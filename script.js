@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME Auto Scan
 // @namespace    https://github.com/SecuredUnderscore/WME-Auto-Scan
-// @version      0.7.1
+// @version      0.8.0
 // @description  Scans a selected area in Waze Map Editor for road closures, user edits, update requests, place update requests, and map suggestions, and sends notifications to Discord or Pushover.
 // @author       SecuredUnderscore
 // @match        https://www.waze.com/editor*
@@ -37,7 +37,7 @@
   // ---------------------------------------------------------------------------
   const SCRIPT_ID = "wme-auto-scan";
   const SCRIPT_NAME = "WME Auto Scan";
-  const SCRIPT_VERSION = "0.7.1"; // keep in sync with @version above
+  const SCRIPT_VERSION = "0.8.0"; // keep in sync with @version above
   const STORAGE_KEY = "wme-auto-scan:settings:v1";
 
   // --- Map API scanning ----------------------------------------------------
@@ -164,6 +164,7 @@
       whitelistSeeded: false, // set once we've added the current user by default
       regions: [first],
       selectedRegion: first.id, // the region the Regions tab shows
+      scraper: { presets: [], flow: null }, // Map Scraping: saved presets and the popup's last blocks
     };
   }
 
@@ -219,6 +220,10 @@
     });
     if (!out.regions.length) out.regions = [defaultRegion()];
     if (!out.regions.some((r) => r.id === out.selectedRegion)) out.selectedRegion = out.regions[0].id;
+    // Presets and the last flow are checked field by field when the popup opens.
+    out.scraper.presets = (Array.isArray(out.scraper.presets) ? out.scraper.presets : [])
+      .filter((p) => p && typeof p.id === "string" && typeof p.name === "string" && p.flow && typeof p.flow === "object");
+    if (!out.scraper.flow || typeof out.scraper.flow !== "object") out.scraper.flow = null;
     out.version = 2;
     return out;
   }
@@ -659,10 +664,12 @@
     regionCode: null,
     permalink: "https://www.waze.com/editor",
     viewport: { w: 1200, h: 800 },
+    imperial: false, // the editor's units setting (speeds in scraped data)
   };
   async function refreshWmeInfo() {
     try { wme.regionCode = await sdk.Settings.getRegionCode(); } catch (e) {}
     try { wme.permalink = (await sdk.Map.getPermalink()) || wme.permalink; } catch (e) {}
+    try { wme.imperial = !!(await sdk.Settings.getUserSettings()).isImperial; } catch (e) {}
     try {
       const el = await sdk.Map.getMapViewportElement();
       if (el && el.clientWidth && el.clientHeight) wme.viewport = { w: el.clientWidth, h: el.clientHeight };
@@ -747,6 +754,10 @@
       // One Features request for bbox [minLon, minLat, maxLon, maxLat].
       features(bbox, params) {
         return get("Features", { bbox: bbox.map((v) => +v.toFixed(6)).join(","), language: "en", v: 2, ...params });
+      },
+      // The conversations (comments) of Update Requests, by id.
+      updateRequests(ids) {
+        return get("MapProblems/UpdateRequests", { ids });
       },
       abort() { for (const c of controllers) c.abort(); },
     };
@@ -1508,17 +1519,24 @@
     return client;
   }
 
-  async function searchIssues(box, keys, isStopped) {
+  // WME's own default place filter: every category, lock rank, residential
+  // or not, and update type. Places come back with their requests attached.
+  // No `page`: the map search rejects it (WME strips it for map searches too).
+  const ISSUE_PLACE_FILTER = { categories: null, lockRanks: [0, 1, 2, 3, 4, 5], residential: null, types: null };
+
+  // The search filters a scan sends for its detectors: open items only.
+  function issueFilters(keys) {
+    const filters = {};
+    if (keys.includes("report")) filters.mapUpdateRequestsFilter = { isOpen: true, commentCountRanges: [] };
+    if (keys.includes("suggestion")) filters.mapSuggestionsFilter = { status: ["OPEN"] };
+    if (keys.includes("placeRequest")) filters.venueUpdateRequestsFilter = ISSUE_PLACE_FILTER;
+    return filters;
+  }
+
+  // One search of a box; `filters` holds a filter per kind of issue wanted.
+  async function searchIssues(box, filters, isStopped) {
     const client = issueClient();
-    const params = { bbox: box.map((v) => +v.toFixed(6)) };
-    if (keys.includes("report")) params.mapUpdateRequestsFilter = { isOpen: true, commentCountRanges: [] };
-    if (keys.includes("suggestion")) params.mapSuggestionsFilter = { status: ["OPEN"] };
-    // WME's own default place filter: every category, lock rank, residential
-    // or not, and update type. Places come back with their requests attached.
-    // No `page`: the map search rejects it (WME strips it for map searches too).
-    if (keys.includes("placeRequest")) {
-      params.venueUpdateRequestsFilter = { categories: null, lockRanks: [0, 1, 2, 3, 4, 5], residential: null, types: null };
-    }
+    const params = { bbox: box.map((v) => +v.toFixed(6)), ...filters };
     let failures = 0;
     for (;;) {
       if (isStopped()) throw stoppedError();
@@ -1539,17 +1557,31 @@
     }
   }
 
-  function issuePass(keys, polygon) {
-    const count = (reply, k) => ((reply[k] && reply[k].objects) || []).length;
+  // Did any group of a reply reach the cap? Places are capped by their
+  // requests, not their number: a capped reply held 478 places with 502 requests.
+  function issueReplyFull(reply) {
+    const list = (k) => (reply[k] && reply[k].objects) || [];
+    if (["mapUpdateRequests", "mapProblems", "editSuggestions", "segmentSuggestions"].some((k) => list(k).length >= ISSUE_SPLIT_AT)) return true;
+    let requests = 0;
+    for (const m of list("venues")) requests += (modelCall(m, "getUpdateRequests", modelAttr(m, "venueUpdateRequests")) || []).length;
+    return requests >= ISSUE_SPLIT_AT;
+  }
+
+  function issuePass(keys, polygon, filters = issueFilters(keys), isStopped = () => !scanState.running, minDeg = ISSUE_MIN_TILE_DEG) {
+    // Boxes stop at the region's own bounds: a whole 1° box around a small
+    // region brings back (and splits on) a city's worth of issues outside it.
+    const bounds = bboxOfRing(polygon[0]);
+    const tiles = regionTiles(polygon, ISSUE_TILE_DEG).map((t) => ({
+      ...t, box: [Math.max(t.box[0], bounds[0]), Math.max(t.box[1], bounds[1]), Math.min(t.box[2], bounds[2]), Math.min(t.box[3], bounds[3])],
+    }));
     return {
-      label: "issues", keys, tiles: regionTiles(polygon, ISSUE_TILE_DEG),
-      fetch: (api, tile) => searchIssues(tile.box, keys, () => !scanState.running),
+      label: "issues", keys, tiles,
+      fetch: (api, tile) => searchIssues(tile.box, filters, isStopped),
       // A group that hit a possible cap is re-searched as quarters (items are
       // deduped by id, so overlap with the parent reply is harmless).
       split: (reply, tile) => {
-        const full = ["mapUpdateRequests", "editSuggestions", "segmentSuggestions", "venues"].some((k) => count(reply, k) >= ISSUE_SPLIT_AT);
-        if (!full) return null;
-        if (tile.box[2] - tile.box[0] <= ISSUE_MIN_TILE_DEG) {
+        if (!issueReplyFull(reply)) return null;
+        if (boxSpan(tile.box) <= minDeg) {
           console.warn("[WME Auto Scan] An Issue Tracker search returned 500+ results in a small area; some may be missing.");
           return null;
         }
@@ -2498,7 +2530,7 @@
   }
 
   async function runOptimize() {
-    if (optimizeState.running || scanState.running || scanState.scheduled) return;
+    if (optimizeState.running || scanState.running || scanState.scheduled || scrapeState.active) return;
     const region = selectedRegion().region;
     if (!region || !region.coordinates) { setStatus("Choose a scan area before optimizing."); return; }
     const tiles = regionTiles(region.coordinates, ROAD_TILE_DEG);
@@ -2621,6 +2653,7 @@
   async function runScan(prof = selectedRegion()) {
     if (scanState.running) return;
     if (optimizeState.running) { setStatus("Optimization is running; this scan was skipped."); return; }
+    if (scrapeState.active) { setStatus("A map scrape is running; this scan was skipped."); return; }
     if (!prof || !prof.region || !prof.region.coordinates) {
       setStatus("Choose a scan area first.");
       return;
@@ -2734,6 +2767,12 @@
     scanState.nextScanAt = 0;
     for (;;) {
       if (!scanState.scheduled) return;
+      if (scrapeState.active) {
+        // A map scrape has the map API; due regions keep their turn and are
+        // scanned once it ends.
+        scanState.intervalTimer = setTimeout(loopScan, 15000);
+        return;
+      }
       const now = Date.now();
       const due = settings.regions
         .filter((r) => !regionProblem(r) && (scanState.nextAt[r.id] || 0) <= now)
@@ -2938,7 +2977,7 @@
     .was-wrap h2 .was-version { font-size: 13px; font-weight: normal; margin-left: 6px; color: var(--was-muted); }
 
     .was-tabs { display: flex; gap: 4px; margin-bottom: 10px; border-bottom: 1px solid var(--was-border); }
-    .was-tab { flex: 1; text-align: center; cursor: pointer; padding: 7px 10px; font-weight: 600;
+    .was-tab { flex: 1; text-align: center; cursor: pointer; padding: 7px 4px; font-weight: 600;
       color: var(--was-muted); border: 1px solid transparent; border-bottom: none; border-radius: 6px 6px 0 0; }
     .was-tab:hover { color: var(--was-text); }
     .was-tab.active { color: var(--was-text); background: var(--was-surface);
@@ -3099,7 +3138,7 @@
   // the current phase, a timer, and a progress bar that fills while scanning
   // and drains (left to right) through the wait before the next scan.
   let mapViewportEl = null; // set in bootstrap
-  let statusBar = null; // { root, phase, time, fill }
+  let statusBar = null; // { root, title, phase, time, fill }
 
   // Short names for the status bar; the Issue Tracker pass lists its detectors.
   const PASS_DETECTOR_NAMES = {
@@ -3116,6 +3155,11 @@
 
   function statusBarState() {
     const now = Date.now();
+    if (scrapeState.running) {
+      const total = scrapeState.tilesTotal + scrapeState.tilesPending;
+      const pct = scrapeState.phase === "writing" ? 100 : total > 0 ? Math.min(100, (scrapeState.tilesDone / total) * 100) : 0;
+      return { title: "Map Scrape Running", phase: scrapeProgressLabel(), time: fmtDuration(now - scrapeState.startTime), pct, fromRight: false };
+    }
     if (scanState.running) {
       const elapsed = fmtDuration(now - (scanState.startTime || now));
       if (scanState.phase === "sending") return { phase: "Sending notifications", time: elapsed, pct: 100, fromRight: false };
@@ -3136,24 +3180,26 @@
 
   function buildStatusBar() {
     const phase = el("span");
+    const title = document.createTextNode("");
     const time = el("div", { class: "was-bar-time" });
     const fill = el("div", { class: "was-bar-fill" });
     const root = el("div", { class: "was-bar" }, [
       el("div", { class: "was-bar-main" }, [
-        el("div", { class: "was-bar-title" }, [document.createTextNode("Auto Scan Running · "), phase]),
+        el("div", { class: "was-bar-title" }, [title, phase]),
         el("div", { class: "was-bar-line" }, [time, el("div", { class: "was-bar-track" }, [fill])]),
       ]),
-      el("button", { class: "was-bar-stop", text: "Stop", title: "Stop scanning", onclick: stopScanning }),
+      // Stops what the bar is showing: a running scrape first, else scanning.
+      el("button", { class: "was-bar-stop", text: "Stop", title: "Stop", onclick: () => (scrapeState.running ? stopScrape() : stopScanning()) }),
     ]);
     // Keep clicks and drags on the bar from reaching the map underneath.
     for (const type of ["pointerdown", "mousedown", "click", "dblclick", "wheel"]) {
       root.addEventListener(type, (e) => e.stopPropagation());
     }
-    return { root, phase, time, fill };
+    return { root, title, phase, time, fill };
   }
 
   function renderStatusBar() {
-    const show = scanState.scheduled && settings.global.showStatusBar !== false && mapViewportEl;
+    const show = (scanState.scheduled || scrapeState.running) && settings.global.showStatusBar !== false && mapViewportEl;
     if (!show) {
       if (statusBar) { statusBar.root.remove(); statusBar = null; }
       return;
@@ -3165,6 +3211,7 @@
       mapViewportEl.appendChild(statusBar.root);
     }
     const s = statusBarState();
+    statusBar.title.nodeValue = (s.title || "Auto Scan Running") + " · ";
     statusBar.phase.textContent = s.phase;
     statusBar.time.textContent = s.time;
     // Scanning fills from the left; the cooldown empties from the left.
@@ -3192,6 +3239,12 @@
   }
 
   function statusText() {
+    if (scrapeState.running) {
+      const elapsed = Date.now() - scrapeState.startTime;
+      const done = scrapeState.tilesDone, total = scrapeState.tilesTotal + scrapeState.tilesPending;
+      const rem = done > 0 && total > done && !scrapeState.phase ? ` (${fmtDuration((elapsed / done) * (total - done))} left)` : "";
+      return `Scraping ${scrapeProgressLabel()}… ${fmtDuration(elapsed)}${rem} · ${scrapeState.found.toLocaleString()} found`;
+    }
     if (optimizeState.running) {
       const elapsed = Date.now() - (optimizeState.startTime || Date.now());
       const done = optimizeState.tilesDone, total = optimizeState.tilesTotal;
@@ -3225,7 +3278,7 @@
 
     // Tab bar.
     const tabs = el("div", { class: "was-tabs" });
-    for (const [id, name] of [["run", "Run"], ["regions", "Regions"], ["settings", "Settings"]]) {
+    for (const [id, name] of [["run", "Run"], ["regions", "Regions"], ["settings", "Settings"], ["utilities", "Utilities"]]) {
       const t = el("div", { class: "was-tab" + (activeTab === id ? " active" : ""), text: name });
       t.addEventListener("click", () => { activeTab = id; refreshUI(); });
       tabs.appendChild(t);
@@ -3244,6 +3297,8 @@
       wrap.appendChild(buildScannersSection());
       wrap.appendChild(buildRegionSettingsSection());
       wrap.appendChild(buildFilteringSection());
+    } else if (activeTab === "utilities") {
+      wrap.appendChild(buildUtilitiesSection());
     } else {
       // What every region shares.
       wrap.appendChild(buildGlobalSection());
@@ -3808,7 +3863,7 @@
     const resuming = !!(mask && !mask.complete);
     const stale = optimized && maskIsStale(mask);
     const total = regionTiles(region.coordinates, ROAD_TILE_DEG).length;
-    const busy = scanState.running || scanState.scheduled;
+    const busy = scanState.running || scanState.scheduled || scrapeState.active;
 
     const box = el("div", { class: "was-hook" + (optimizeOpen ? " open" : ""), style: "margin-bottom:8px" });
     const title = el("div", { class: "was-hook-title", text: "Optimization: " });
@@ -3844,7 +3899,7 @@
           runOptimize();
         },
       });
-      if (busy) { optBtn.disabled = true; optBtn.title = "Stop scanning to optimize. " + OPTIMIZE_HELP; }
+      if (busy) { optBtn.disabled = true; optBtn.title = (scrapeState.active ? "Wait for the map scrape to finish to optimize. " : "Stop scanning to optimize. ") + OPTIMIZE_HELP; }
       btns.appendChild(optBtn);
       if (mask) {
         const clearBtn = el("button", { class: "was-btn secondary", text: "Clear", title: "Forget this area's optimization. Road closures and User edits go back to scanning the whole area.", onclick: () => { clearMask(region); refreshUI(); } });
@@ -4128,6 +4183,2676 @@
   };
 
   // ---------------------------------------------------------------------------
+  // Utilities: Map Scraping
+  // ---------------------------------------------------------------------------
+  // A scrape reads one datatype from the map API over one or more regions (or
+  // re-reads the file of an earlier scrape), keeps the objects that pass the
+  // filter blocks and downloads them as an Excel or CSV file. The popup edits a "flow":
+  //   { input: { kind: "regions" | "csv" | null, regions: [region id] },
+  //     datatype, filters: [node], output: { file: "xlsx" | "csv", splitRegions }, detail, speedUnit }
+  // A filter node is a condition { field, op, value } or a group
+  // { group: "any" | "none", children: [node] }; the top level is "all of".
+  // Datatypes (MS_TYPES, further down) declare their fields; everything here is
+  // driven by those declarations.
+  const MS_DAY = 86400000;
+  const MS_LIST_SEP = " | "; // joins multi-value cells (categories, alternate names)
+  const MS_COLORS = { input: "#3b82f6", output: "#0f9d58", group: "#c77700" };
+  const scrapeState = {
+    running: false, // false again as soon as Stop is pressed
+    active: false, // true until the run has wound down (a stopped run may still be finishing a request)
+    api: null, startTime: 0,
+    tilesDone: 0, tilesTotal: 0, tilesPending: 0, // same counters runPass keeps for a scan
+    label: "", regionName: "", found: 0, phase: "",
+    last: null, // { text, at }: how the latest run ended
+  };
+
+  // --- Filter operators, by field type --------------------------------------
+  const MS_OPS = {
+    text: [["has", "includes"], ["nhas", "does not include"], ["is", "is"], ["isnt", "is not"], ["starts", "starts with"], ["ends", "ends with"], ["re", "matches regex"], ["empty", "is empty"], ["nempty", "is not empty"]],
+    number: [["eq", "="], ["ne", "≠"], ["gt", ">"], ["ge", "≥"], ["lt", "<"], ["le", "≤"], ["between", "between"], ["empty", "is empty"], ["nempty", "is not empty"]],
+    enum: [["any", "is"], ["none", "is not"]],
+    set: [["any", "includes any of"], ["all", "includes all of"], ["none", "includes none of"], ["empty", "is empty"], ["nempty", "is not empty"]],
+    bool: [["yes", "Yes"], ["no", "No"]],
+    date: [["last", "in the last"], ["older", "older than"], ["after", "after"], ["before", "before"], ["between", "between"], ["empty", "is empty"], ["nempty", "is not empty"]],
+  };
+  MS_OPS.texts = MS_OPS.text; // a list of texts (alternate names): any entry may match
+  const MS_NO_VALUE = new Set(["empty", "nempty"]);
+
+  function msNorm(s) {
+    return String(s == null ? "" : s).trim().toLowerCase();
+  }
+  function msNum(x) {
+    return x === "" || x == null ? NaN : Number(x);
+  }
+  function msRegex(text) {
+    try { return new RegExp(String(text), "i"); } catch (e) { return null; }
+  }
+  // The label of the first "matches regex" block whose pattern can't be read.
+  function msBadRegex(nodes, fields) {
+    for (const n of nodes) {
+      if (n.group) { const inner = msBadRegex(n.children, fields); if (inner) return inner; continue; }
+      const def = fields.get(n.field);
+      if (def && n.op === "re" && (def.type === "text" || def.type === "texts") && msNorm(n.value) !== "" && !msRegex(n.value)) return def.label;
+    }
+    return null;
+  }
+  // Local midnight of a "YYYY-MM-DD" day, or of the day `plus` days after it.
+  function msDayStart(text, plus = 0) {
+    const m = /^(\d{4})-(\d\d)-(\d\d)/.exec(String(text || ""));
+    return m ? new Date(+m[1], +m[2] - 1, +m[3] + plus).getTime() : NaN;
+  }
+
+  // A field's choices as [[code, label]]; lists that come from WME (road
+  // types, categories) are functions, resolved once.
+  const msOptionCache = new Map();
+  function msOptions(def) {
+    if (typeof def.options !== "function") return def.options || [];
+    if (!msOptionCache.has(def)) {
+      let list = [];
+      try { list = def.options() || []; } catch (e) { console.warn("[WME Auto Scan] couldn't list " + def.label, e); }
+      msOptionCache.set(def, list);
+    }
+    return msOptionCache.get(def);
+  }
+  // A field's CSV column name: its label, plus the unit where one applies.
+  function msHeader(def) {
+    const unit = typeof def.unit === "function" ? def.unit() : def.unit;
+    return unit ? `${def.label} (${unit})` : def.label;
+  }
+  function msLabelOf(def, code) {
+    const hit = msOptions(def).find((o) => String(o[0]) === String(code));
+    return hit ? hit[1] : String(code);
+  }
+
+  // Is this block filled in enough to filter on? Blank blocks are ignored, so
+  // a fresh "Name includes ___" block changes nothing until it has a value.
+  function msActive(node, fields) {
+    if (node.group) return node.children.some((c) => msActive(c, fields));
+    const def = fields.get(node.field);
+    if (!def) return false;
+    if (def.active) return def.active(node);
+    const v = node.value;
+    switch (def.type) {
+      case "text": case "texts": return MS_NO_VALUE.has(node.op) || (msNorm(v) !== "" && (node.op !== "re" || msRegex(v) !== null));
+      case "number":
+        if (MS_NO_VALUE.has(node.op)) return true;
+        if (node.op === "between") return Array.isArray(v) && (Number.isFinite(msNum(v[0])) || Number.isFinite(msNum(v[1])));
+        return Number.isFinite(msNum(v));
+      case "enum": return Array.isArray(v) && v.length > 0;
+      case "set": return MS_NO_VALUE.has(node.op) || (Array.isArray(v) && v.length > 0);
+      case "bool": case "choice": return true;
+      case "date":
+        if (MS_NO_VALUE.has(node.op)) return true;
+        if (node.op === "last" || node.op === "older") return msNum(v) >= 0;
+        if (node.op === "between") return Array.isArray(v) && (!Number.isNaN(msDayStart(v[0])) || !Number.isNaN(msDayStart(v[1])));
+        return !Number.isNaN(msDayStart(v));
+      default: return false;
+    }
+  }
+
+  // One condition as a test of the field's value. Texts compare without case.
+  function msCondition(def, node) {
+    if (def.compile) return def.compile(node);
+    const op = node.op, value = node.value;
+    switch (def.type) {
+      case "text": case "texts": {
+        const needle = msNorm(value);
+        const re = op === "re" ? msRegex(value) : null;
+        if (op === "re" && !re) return null;
+        const hit = {
+          has: (s) => s.includes(needle), nhas: (s) => s.includes(needle),
+          is: (s) => s === needle, isnt: (s) => s === needle,
+          starts: (s) => s.startsWith(needle), ends: (s) => s.endsWith(needle),
+          re: (s, original) => re.test(original),
+        }[op];
+        const negative = op === "nhas" || op === "isnt";
+        return (v) => {
+          const list = (Array.isArray(v) ? v : [v]).map((x) => (x == null ? "" : String(x))).filter((x) => x.trim() !== "");
+          if (op === "empty") return !list.length;
+          if (op === "nempty") return list.length > 0;
+          const found = list.some((s) => hit(msNorm(s), s));
+          return negative ? !found : found;
+        };
+      }
+      case "number": {
+        const a = msNum(Array.isArray(value) ? value[0] : value), b = msNum(Array.isArray(value) ? value[1] : NaN);
+        const test = (v) => {
+          const n = v == null || v === "" ? NaN : Number(v);
+          if (op === "empty") return Number.isNaN(n);
+          if (op === "nempty") return !Number.isNaN(n);
+          if (Number.isNaN(n)) return op === "ne";
+          switch (op) {
+            case "eq": return n === a;
+            case "ne": return n !== a;
+            case "gt": return n > a;
+            case "ge": return n >= a;
+            case "lt": return n < a;
+            case "le": return n <= a;
+            default: return (Number.isNaN(a) || n >= a) && (Number.isNaN(b) || n <= b); // between
+          }
+        };
+        return def.ways ? msWaysTest(test, node) : test;
+      }
+      case "enum": {
+        const wanted = new Set(value.map(String));
+        return (v) => (v != null && wanted.has(String(v))) === (op !== "none");
+      }
+      case "set": {
+        const wanted = [...new Set((value || []).map(String))];
+        return (v) => {
+          const have = new Set((Array.isArray(v) ? v : v == null ? [] : [v]).map(String));
+          if (op === "empty") return !have.size;
+          if (op === "nempty") return have.size > 0;
+          if (op === "all") return wanted.every((w) => have.has(w));
+          return wanted.some((w) => have.has(w)) === (op !== "none");
+        };
+      }
+      case "bool": return (v) => !!v === (op !== "no");
+      case "choice": return def.test ? (v) => def.test(v, value) : (v) => String(v) === String(value);
+      case "date": {
+        const now = Date.now();
+        const from = msDayStart(Array.isArray(value) ? value[0] : value), end = msDayStart(Array.isArray(value) ? value[1] : NaN, 1);
+        const days = msNum(value) * MS_DAY;
+        return (v) => {
+          const t = v == null || v === "" ? NaN : Number(v);
+          if (op === "empty") return Number.isNaN(t);
+          if (op === "nempty") return !Number.isNaN(t);
+          if (Number.isNaN(t)) return false;
+          switch (op) {
+            case "last": return t >= now - days;
+            case "older": return t < now - days;
+            case "after": return t >= from;
+            case "before": return t < from;
+            default: return (Number.isNaN(from) || t >= from) && (Number.isNaN(end) || t < end); // between, whole days
+          }
+        };
+      }
+      default: return null;
+    }
+  }
+
+  // A value a segment has per direction (a `ways` field: Speed limit, Lane
+  // width) is one block with a direction: Both, A → B or B → A. "Both" asks
+  // every direction traffic can use; in a comparison, a direction with no
+  // value is left out as long as the other has one.
+  const MS_WAYS = [["both", "Both"], ["fwd", "A → B"], ["rev", "B → A"]];
+  function msWaysTest(test, node) {
+    const way = node.way === "fwd" || node.way === "rev" ? node.way : "both";
+    return (v) => {
+      if (!v) return false;
+      if (way !== "both") return test(v[way]);
+      let values = (v.direction === 1 ? ["fwd"] : v.direction === 2 ? ["rev"] : ["fwd", "rev"]).map((k) => v[k]);
+      if (!MS_NO_VALUE.has(node.op)) {
+        const set = values.filter((x) => x != null && x !== "");
+        if (set.length) values = set;
+      }
+      return values.every(test);
+    };
+  }
+  function msWaysField(key, label, group, fwdKey, revKey, more) {
+    const pick = more && more.blankZero ? (x) => x || null : (x) => x; // 0 lanes is "no value"
+    return {
+      key, label, group, type: "number", filterOnly: true, ways: true, needs: [fwdKey, revKey],
+      from: (get) => ({ fwd: pick(get(fwdKey)), rev: pick(get(revKey)), direction: get("direction") }),
+      ...more,
+    };
+  }
+
+  // Filter blocks -> one test(get), where get(key) reads a field's value.
+  // Returns null when no block is filled in (everything passes).
+  function msCompileNode(node, fields, missing) {
+    if (node.group) {
+      const kids = node.children.map((c) => msCompileNode(c, fields, missing)).filter(Boolean);
+      if (!kids.length) return null;
+      if (node.group === "none") return (get) => !kids.some((k) => k(get));
+      return (get) => kids.some((k) => k(get));
+    }
+    const def = fields.get(node.field);
+    if (!def || !msActive(node, fields)) return null;
+    if (missing && missing.has(def.key)) return () => false; // the CSV has no such column
+    const test = msCondition(def, node);
+    if (!test) return null;
+    return (get) => test(get(def.key));
+  }
+  function msCompile(nodes, fields, missing) {
+    const tests = nodes.map((n) => msCompileNode(n, fields, missing)).filter(Boolean);
+    return tests.length ? (get) => tests.every((t) => t(get)) : () => true;
+  }
+
+  // Every field key the filled-in blocks read.
+  function msUsedFields(nodes, fields, out = new Set()) {
+    for (const n of nodes) {
+      if (n.group) msUsedFields(n.children, fields, out);
+      else if (msActive(n, fields)) out.add(n.field);
+    }
+    return out;
+  }
+
+  // --- Flow model ---------------------------------------------------------------
+  let msSeq = 0;
+  function msNewNode(def) {
+    const node = { id: "n" + Date.now().toString(36) + (msSeq++).toString(36), field: def.key };
+    if (def.fresh) return Object.assign(node, def.fresh());
+    if (def.ways) node.way = "both";
+    switch (def.type) {
+      case "number": return Object.assign(node, { op: "eq", value: "" });
+      case "enum": case "set": return Object.assign(node, { op: "any", value: [] });
+      case "bool": return Object.assign(node, { op: "yes" });
+      case "choice": return Object.assign(node, { op: "is", value: msOptions(def)[0][0] });
+      case "date": return Object.assign(node, { op: "last", value: "7" });
+      default: return Object.assign(node, { op: "has", value: "" });
+    }
+  }
+
+  // A stored value in the shape its field and operator take (a hand-edited or
+  // older settings file may hold anything).
+  function msFixValue(def, node, fresh) {
+    const v = node.value;
+    if (def.valid) return def.valid(v) ? v : fresh.value;
+    const pair = () => (Array.isArray(v) && v.length === 2 ? v.map((x) => (x == null ? "" : String(x))) : ["", ""]);
+    const single = () => (typeof v === "string" || typeof v === "number" ? v : "");
+    switch (def.type) {
+      case "enum": case "set": return Array.isArray(v) ? v : [];
+      case "choice": return msOptions(def).some((o) => String(o[0]) === String(v)) ? v : fresh.value;
+      case "bool": return undefined;
+      case "number": case "date": return node.op === "between" ? pair() : single();
+      default: return single();
+    }
+  }
+
+  function msDefaultFlow() {
+    // speedUnit: "mph" | "km/h", or null to follow the editor's own setting.
+    return { input: { kind: null, regions: [] }, datatype: null, filters: [], output: { file: "xlsx", splitRegions: false }, detail: "basic", speedUnit: null };
+  }
+
+  // The fields a flow's filters can use.
+  function msFieldMap(type) {
+    return type.byKey;
+  }
+
+  function msCleanNodes(nodes, fields, depth = 0) {
+    const out = [];
+    for (let n of Array.isArray(nodes) ? nodes : []) {
+      if (!n || typeof n !== "object") continue;
+      const id = typeof n.id === "string" ? n.id : "n" + (msSeq++).toString(36);
+      if (n.group) {
+        if (depth < 2) out.push({ id, group: n.group === "none" ? "none" : "any", children: msCleanNodes(n.children, fields, depth + 1) });
+        continue;
+      }
+      let def = fields.get(n.field);
+      // A block stored on one direction's own field, from before the two became one block.
+      if (def && def.movedTo) { n = { ...n, field: def.movedTo[0], way: def.movedTo[1] }; def = fields.get(n.field); }
+      if (!def || def.outputOnly) continue;
+      const fresh = msNewNode(def);
+      const ops = def.ops || MS_OPS[def.type];
+      const op = n.op != null && (!ops || ops.some((o) => o[0] === n.op)) ? n.op : fresh.op;
+      const node = { ...fresh, ...n, id, op };
+      node.value = msFixValue(def, node, fresh);
+      if (def.ways) node.way = MS_WAYS.some((w) => w[0] === n.way) ? n.way : "both";
+      out.push(node);
+    }
+    return out;
+  }
+
+  // Bring a stored flow or preset to the current shape (unknown datatypes,
+  // fields and deleted regions drop out).
+  function msNormalizeFlow(raw) {
+    const flow = msDefaultFlow();
+    if (!raw || typeof raw !== "object") return flow;
+    raw = JSON.parse(JSON.stringify(raw)); // editing the blocks must not edit the stored preset
+    const input = raw.input || {};
+    const known = new Set(settings.regions.filter((r) => r.region && r.region.coordinates).map((r) => r.id));
+    flow.input.regions = [...new Set((Array.isArray(input.regions) ? input.regions : []).filter((id) => known.has(id)))];
+    flow.input.kind = input.kind === "csv" ? "csv" : input.kind === "regions" && flow.input.regions.length ? "regions" : null;
+    if (MS_TYPES[raw.datatype]) {
+      flow.datatype = raw.datatype;
+      flow.filters = msCleanNodes(raw.filters, msFieldMap(MS_TYPES[raw.datatype]));
+    }
+    flow.output.splitRegions = !!(raw.output && raw.output.splitRegions);
+    flow.output.file = raw.output && raw.output.file === "csv" ? "csv" : "xlsx";
+    flow.detail = raw.detail === "detailed" ? "detailed" : "basic";
+    flow.speedUnit = raw.speedUnit === "mph" || raw.speedUnit === "km/h" ? raw.speedUnit : null;
+    return flow;
+  }
+
+  // The presets that ship with the script: simple starting points.
+  const MS_BUILTIN_PRESETS = [
+    { id: "builtin:closures", name: "Closures", builtin: true, flow: { datatype: "closure" } },
+    { id: "builtin:mapNotes", name: "Map Notes", builtin: true, flow: { datatype: "mapNote" } },
+  ];
+  function msPresets() {
+    return [...MS_BUILTIN_PRESETS, ...settings.scraper.presets];
+  }
+
+  // A datatype's first filter block: its simplest filter, ready to fill in.
+  function msStarterFilters(typeKey) {
+    const type = MS_TYPES[typeKey];
+    const def = type && type.fields.find((f) => f.key === type.starter);
+    return def ? [msNewNode(def)] : [];
+  }
+
+  // --- CSV and zip ----------------------------------------------------------------
+  function msCsvCell(v) {
+    let s = v == null ? "" : String(v);
+    // A text starting with = + - @ runs as a formula in a spreadsheet; a
+    // leading apostrophe makes it plain text. Numbers are left alone.
+    if (/^[=+\-@\t]/.test(s) && !/^-?\d+(\.\d+)?$/.test(s)) s = "'" + s;
+    return /[",\r\n]/.test(s) || /^\s|\s$/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  }
+
+  // CSV text as an array of chunks (a Blob takes them as they are), so a huge
+  // scrape never has to exist as one string. The BOM makes Excel read UTF-8.
+  function msCsvParts(header, rows) {
+    const parts = ["﻿" + header.map(msCsvCell).join(",") + "\r\n"];
+    for (let i = 0; i < rows.length; i += 2000) {
+      parts.push(rows.slice(i, i + 2000).map((r) => r.map(msCsvCell).join(",") + "\r\n").join(""));
+    }
+    return parts;
+  }
+
+  function msParseCsv(text) {
+    if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+    const rows = [];
+    let row = [], cell = "", quoted = false;
+    const endCell = () => {
+      row.push(/^'[=+\-@\t]/.test(cell) ? cell.slice(1) : cell); // undo msCsvCell's formula guard
+      cell = "";
+    };
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (quoted) {
+        if (ch !== '"') cell += ch;
+        else if (text[i + 1] === '"') { cell += '"'; i++; }
+        else quoted = false;
+      } else if (ch === '"' && cell === "") quoted = true;
+      else if (ch === ",") endCell();
+      else if (ch === "\r" || ch === "\n") {
+        if (ch === "\r" && text[i + 1] === "\n") i++;
+        endCell();
+        rows.push(row);
+        row = [];
+      } else cell += ch;
+    }
+    if (cell !== "" || row.length) { endCell(); rows.push(row); }
+    return rows.filter((r) => r.length > 1 || r[0] !== "");
+  }
+
+  const MS_CRC_TABLE = (() => {
+    const table = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      table[n] = c >>> 0;
+    }
+    return table;
+  })();
+  // `crc` carries the checksum on from an earlier piece of the same data.
+  function msCrc32(bytes, crc = 0) {
+    let c = (crc ^ 0xffffffff) >>> 0;
+    for (let i = 0; i < bytes.length; i++) c = MS_CRC_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  }
+  async function msBlobCrc(blob) {
+    let crc = 0;
+    const reader = blob.stream().getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return crc;
+      crc = msCrc32(value, crc);
+    }
+  }
+  // Deflated bytes of a blob, or null where the browser can't (the file is then stored as it is).
+  async function msDeflate(blob) {
+    if (typeof CompressionStream !== "function") return null;
+    try { return await new Response(blob.stream().pipeThrough(new CompressionStream("deflate-raw"))).blob(); } catch (e) { return null; }
+  }
+
+  // A zip, [{ name, data: Blob }] -> Blob, without pulling in a zip library:
+  // the container of an Excel file and of several CSVs.
+  async function msZip(files, type = "application/zip") {
+    const enc = new TextEncoder(), local = [], central = [];
+    const now = new Date();
+    const time = (now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1);
+    const date = ((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate();
+    let offset = 0;
+    for (const f of files) {
+      const name = enc.encode(f.name), size = f.data.size, crc = await msBlobCrc(f.data);
+      const packed = await msDeflate(f.data);
+      const deflated = !!packed && packed.size < size;
+      const body = deflated ? packed : f.data;
+      const head = new DataView(new ArrayBuffer(30));
+      head.setUint32(0, 0x04034b50, true); head.setUint16(4, 20, true);
+      head.setUint16(6, 0x0800, true); // file names are UTF-8
+      head.setUint16(8, deflated ? 8 : 0, true);
+      head.setUint16(10, time, true); head.setUint16(12, date, true);
+      head.setUint32(14, crc, true); head.setUint32(18, body.size, true); head.setUint32(22, size, true);
+      head.setUint16(26, name.length, true);
+      local.push(head.buffer, name, body);
+      const entry = new DataView(new ArrayBuffer(46));
+      entry.setUint32(0, 0x02014b50, true); entry.setUint16(4, 20, true); entry.setUint16(6, 20, true);
+      entry.setUint16(8, 0x0800, true); entry.setUint16(10, deflated ? 8 : 0, true);
+      entry.setUint16(12, time, true); entry.setUint16(14, date, true);
+      entry.setUint32(16, crc, true); entry.setUint32(20, body.size, true); entry.setUint32(24, size, true);
+      entry.setUint16(28, name.length, true); entry.setUint32(42, offset, true);
+      central.push(entry.buffer, name);
+      offset += 30 + name.length + body.size;
+    }
+    const centralSize = central.reduce((n, p) => n + p.byteLength, 0);
+    const end = new DataView(new ArrayBuffer(22));
+    end.setUint32(0, 0x06054b50, true);
+    end.setUint16(8, files.length, true); end.setUint16(10, files.length, true);
+    end.setUint32(12, centralSize, true); end.setUint32(16, offset, true);
+    return new Blob([...local, ...central, end.buffer], { type });
+  }
+
+  // The files of a zip by name, each read (and inflated) when asked for.
+  function msUnzip(bytes) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength), dec = new TextDecoder();
+    let end = bytes.length - 22;
+    while (end >= 0 && view.getUint32(end, true) !== 0x06054b50) end--;
+    if (end < 0) throw new Error("it isn't a readable Excel file.");
+    const files = new Map();
+    let at = view.getUint32(end + 16, true);
+    for (let left = view.getUint16(end + 10, true); left > 0 && view.getUint32(at, true) === 0x02014b50; left--) {
+      const method = view.getUint16(at + 10, true), size = view.getUint32(at + 20, true), start = view.getUint32(at + 42, true);
+      const nameLength = view.getUint16(at + 28, true);
+      files.set(dec.decode(bytes.subarray(at + 46, at + 46 + nameLength)), async () => {
+        const from = start + 30 + view.getUint16(start + 26, true) + view.getUint16(start + 28, true);
+        const data = bytes.subarray(from, from + size);
+        if (method !== 8) return dec.decode(data);
+        return new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).text();
+      });
+      at += 46 + nameLength + view.getUint16(at + 30, true) + view.getUint16(at + 32, true);
+    }
+    return files;
+  }
+
+  // --- Excel -------------------------------------------------------------------
+  // A workbook is a zip of XML: one worksheet per table, with a coloured,
+  // frozen header row and filter buttons, columns sized to their contents,
+  // numbers and dates as real numbers and dates, and the permalink as a link.
+  const MS_XLSX_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+  const MS_XLSX_ROWS = 1048575; // rows a sheet holds under its header
+  const MS_XLSX_CELL = 32767; // characters a cell holds
+  const MS_XLSX_LINK = 255; // characters a HYPERLINK formula's address may have
+  const MS_LINK_TEXT = "Open";
+  function msXml(text) {
+    return String(text).replace(/[^\x09\x0A\x20-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]/gu, "")
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+  function msColumnLetters(index) {
+    let out = "";
+    for (let i = index + 1; i > 0; i = Math.floor((i - 1) / 26)) out = String.fromCharCode(65 + ((i - 1) % 26)) + out;
+    return out;
+  }
+  // Excel counts days from 1900 in the sheet's own (local) time.
+  const msExcelDate = (ms) => (ms - new Date(ms).getTimezoneOffset() * 60000) / MS_DAY + 25569;
+  function msExcelDateText(serial) {
+    const d = new Date(Math.round((serial - 25569) * 86400) * 1000), p = (x) => String(x).padStart(2, "0");
+    return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}`;
+  }
+  function msSheetName(name, taken) {
+    const base = String(name).replace(/[\[\]:*?\/\\]/g, " ").replace(/\s+/g, " ").replace(/^[' ]+|[' ]+$/g, "").slice(0, 31).trim() || "Sheet";
+    let out = base;
+    for (let i = 2; taken.has(out.toLowerCase()); i++) out = base.slice(0, 31 - String(i).length - 1) + " " + i;
+    taken.add(out.toLowerCase());
+    return out;
+  }
+
+  // Rows [from, to) of a table as one worksheet, in chunks of XML.
+  function msSheetXml(table, from, to) {
+    const { header, kinds, rows } = table;
+    const letters = header.map((h, i) => msColumnLetters(i));
+    const widths = header.map((h) => String(h).length + 3); // room for the filter button
+    const text = (ref, v, style) => `<c r="${ref}"${style} t="inlineStr"><is><t xml:space="preserve">${msXml(String(v).slice(0, MS_XLSX_CELL))}</t></is></c>`;
+    const body = [];
+    let chunk = "";
+    for (let r = from; r < to; r++) {
+      const row = rows[r], at = r - from + 2;
+      chunk += `<row r="${at}">`;
+      for (let c = 0; c < header.length; c++) {
+        const v = row[c];
+        if (v === "" || v == null) continue;
+        const ref = letters[c] + at, kind = kinds[c];
+        let length;
+        if (kind === "date" && typeof v === "number") { chunk += `<c r="${ref}" s="2"><v>${msExcelDate(v)}</v></c>`; length = 19; }
+        else if (kind === "number" && typeof v === "number") { chunk += `<c r="${ref}"><v>${v}</v></c>`; length = String(v).length; }
+        else if (kind === "link" && String(v).length <= MS_XLSX_LINK) {
+          chunk += `<c r="${ref}" s="3" t="str"><f>HYPERLINK("${msXml(String(v).replace(/"/g, '""'))}","${MS_LINK_TEXT}")</f><v>${MS_LINK_TEXT}</v></c>`;
+          length = MS_LINK_TEXT.length;
+        } else { chunk += text(ref, v, ""); length = String(v).length; }
+        if (length > widths[c]) widths[c] = length;
+      }
+      chunk += "</row>";
+      if (chunk.length > 1 << 20) { body.push(chunk); chunk = ""; }
+    }
+    body.push(chunk);
+    const range = `A1:${letters[header.length - 1]}${to - from + 1}`;
+    const cols = widths.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${Math.min(60, w + 2)}" customWidth="1"/>`).join("");
+    return [
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        + '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>'
+        + `<cols>${cols}</cols><sheetData><row r="1" ht="22" customHeight="1">${header.map((h, i) => text(letters[i] + 1, h, ' s="1"')).join("")}</row>`,
+      ...body,
+      `</sheetData><autoFilter ref="${range}"/><ignoredErrors><ignoredError sqref="${range}" numberStoredAsText="1"/></ignoredErrors></worksheet>`,
+    ];
+  }
+
+  // [{ name, table }] -> the workbook, one sheet each (more where a table
+  // outgrows a sheet). `color` fills the header rows.
+  async function msXlsx(sheets, color) {
+    const taken = new Set(), parts = [];
+    for (const sheet of sheets) {
+      const count = Math.max(1, Math.ceil(sheet.table.rows.length / MS_XLSX_ROWS));
+      for (let i = 0; i < count; i++) {
+        parts.push({
+          name: msSheetName(count > 1 ? `${sheet.name} ${i + 1}` : sheet.name, taken),
+          xml: msSheetXml(sheet.table, i * MS_XLSX_ROWS, Math.min(sheet.table.rows.length, (i + 1) * MS_XLSX_ROWS)),
+        });
+      }
+    }
+    const head = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+    const main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    const office = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    const pack = "http://schemas.openxmlformats.org/package/2006";
+    const sheetType = "application/vnd.openxmlformats-officedocument.spreadsheetml";
+    const fill = "FF" + String(color || "#546e7a").replace("#", "").toUpperCase();
+    const files = [
+      ["[Content_Types].xml", `${head}<Types xmlns="${pack}/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>`
+        + `<Override PartName="/xl/workbook.xml" ContentType="${sheetType}.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="${sheetType}.styles+xml"/>`
+        + parts.map((p, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="${sheetType}.worksheet+xml"/>`).join("") + "</Types>"],
+      ["_rels/.rels", `${head}<Relationships xmlns="${pack}/relationships"><Relationship Id="rId1" Type="${office}/officeDocument" Target="xl/workbook.xml"/></Relationships>`],
+      ["xl/workbook.xml", `${head}<workbook xmlns="${main}" xmlns:r="${office}"><sheets>`
+        + parts.map((p, i) => `<sheet name="${msXml(p.name)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join("") + "</sheets></workbook>"],
+      ["xl/_rels/workbook.xml.rels", `${head}<Relationships xmlns="${pack}/relationships">`
+        + parts.map((p, i) => `<Relationship Id="rId${i + 1}" Type="${office}/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join("")
+        + `<Relationship Id="rId${parts.length + 1}" Type="${office}/styles" Target="styles.xml"/></Relationships>`],
+      // Cell styles: 0 plain, 1 header, 2 date and time, 3 link.
+      ["xl/styles.xml", `${head}<styleSheet xmlns="${main}"><numFmts count="1"><numFmt numFmtId="164" formatCode="yyyy\\-mm\\-dd\\ hh:mm:ss"/></numFmts>`
+        + '<fonts count="3"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font>'
+        + '<font><u/><sz val="11"/><color rgb="FF0563C1"/><name val="Calibri"/></font></fonts>'
+        + `<fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="${fill}"/><bgColor indexed="64"/></patternFill></fill></fills>`
+        + '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
+        + '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+        + '<cellXfs count="4"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+        + '<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment vertical="center"/></xf>'
+        + '<xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>'
+        + '<xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs>'
+        + '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>'],
+      ...parts.map((p, i) => [`xl/worksheets/sheet${i + 1}.xml`, p.xml]),
+    ];
+    return msZip(files.map(([name, xml]) => ({ name, data: new Blob(Array.isArray(xml) ? xml : [xml]) })), MS_XLSX_TYPE);
+  }
+
+  // An Excel file of an earlier scrape (also after Excel has saved it again)
+  // back to { headers, rows } of text, as msParseCsv gives for a CSV. Sheets
+  // are read one after another; a column is found by its header, since the
+  // sheets of one file needn't share all of them.
+  async function msParseXlsx(bytes) {
+    const files = msUnzip(bytes);
+    const read = async (name) => (files.has(name) ? new DOMParser().parseFromString(await files.get(name)(), "application/xml") : null);
+    const all = (node, tag) => [...node.getElementsByTagName(tag)];
+    const sharedDoc = await read("xl/sharedStrings.xml");
+    const shared = sharedDoc ? all(sharedDoc, "si").map((si) => all(si, "t").filter((t) => t.parentNode.nodeName !== "rPh").map((t) => t.textContent).join("")) : [];
+    // Which cell styles show their number as a date.
+    const dateStyles = new Set(), styles = await read("xl/styles.xml"), xfs = styles && styles.getElementsByTagName("cellXfs")[0];
+    if (xfs) {
+      const custom = new Map(all(styles, "numFmt").map((f) => [f.getAttribute("numFmtId"), f.getAttribute("formatCode") || ""]));
+      [...xfs.children].forEach((xf, i) => {
+        const id = Number(xf.getAttribute("numFmtId")), code = custom.get(String(id));
+        if ((id >= 14 && id <= 22) || (id >= 45 && id <= 47) || (code && /[ymdhs]/i.test(code.replace(/"[^"]*"|\\.|\[[^\]]*\]/g, "")))) dateStyles.add(String(i));
+      });
+    }
+    const cellText = (c) => {
+      const kind = c.getAttribute("t"), f = c.getElementsByTagName("f")[0], v = c.getElementsByTagName("v")[0];
+      const link = f && /^=?HYPERLINK\("((?:[^"]|"")*)"/i.exec(f.textContent);
+      if (link) return link[1].replace(/""/g, '"');
+      if (kind === "inlineStr") return all(c, "t").map((t) => t.textContent).join("");
+      const raw = v ? v.textContent : "";
+      if (kind === "s") return shared[Number(raw)] || "";
+      if ((!kind || kind === "n") && raw !== "" && dateStyles.has(c.getAttribute("s") || "0")) return msExcelDateText(Number(raw));
+      return raw;
+    };
+    const column = (ref) => { let n = 0; for (const ch of ref) { if (ch < "A" || ch > "Z") break; n = n * 26 + ch.charCodeAt(0) - 64; } return n - 1; };
+    const names = [...files.keys()].filter((name) => /^xl\/worksheets\/sheet\d+\.xml$/.test(name)).sort((a, b) => parseInt(a.slice(19), 10) - parseInt(b.slice(19), 10));
+    const headers = [], rows = [];
+    for (const name of names) {
+      const doc = await read(name);
+      let place = null; // this sheet's column -> column of `headers`
+      for (const row of all(doc, "row")) {
+        const cells = [];
+        let next = 0;
+        for (const c of all(row, "c")) {
+          const ref = c.getAttribute("r"), at = ref ? column(ref) : next;
+          next = at + 1;
+          cells[at] = cellText(c);
+        }
+        if (!place) {
+          place = [];
+          for (let i = 0; i < cells.length; i++) {
+            const title = cells[i] == null ? "" : cells[i];
+            let at = headers.findIndex((h) => msNorm(h) === msNorm(title));
+            if (at < 0) at = headers.push(title) - 1;
+            place[i] = at;
+          }
+          continue;
+        }
+        const out = [];
+        for (let i = 0; i < cells.length; i++) if (cells[i] != null && place[i] != null) out[place[i]] = cells[i];
+        rows.push(out);
+      }
+    }
+    for (const row of rows) for (let i = 0; i < headers.length; i++) if (row[i] == null) row[i] = "";
+    return { headers, rows };
+  }
+
+  function msDownload(blob, name) {
+    const url = URL.createObjectURL(blob);
+    const a = el("a", { href: url, download: name });
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+  }
+
+  function msFileName(text) {
+    return String(text).replace(/[\\/:*?"<>|\s]+/g, "-").replace(/^-+|-+$/g, "") || "scrape";
+  }
+
+  // --- Values <-> CSV cells ----------------------------------------------------
+  function msFmtDate(ms) {
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return "";
+    const p = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  }
+
+  function msFmt(def, v) {
+    if (v == null) return "";
+    if (def.format) return def.format(v);
+    switch (def.type) {
+      case "bool": return v ? "Yes" : "No";
+      case "enum": case "choice": return msLabelOf(def, v);
+      case "set": return (Array.isArray(v) ? v : [v]).map((x) => msLabelOf(def, x)).join(MS_LIST_SEP);
+      case "texts": return (Array.isArray(v) ? v : [v]).filter((x) => x != null && x !== "").join(MS_LIST_SEP);
+      case "date": return msFmtDate(v);
+      case "number": return Number.isFinite(v) && def.digits != null ? String(+v.toFixed(def.digits)) : String(v);
+      default: return String(v);
+    }
+  }
+
+  // A field's value as its table cell: numbers and dates (epoch ms) stay
+  // numbers, so Excel gets real ones; the rest is the text msFmt gives.
+  const msColumnKind = (def) => (def.format ? "text" : def.type === "date" ? "date" : def.type === "number" ? "number" : "text");
+  function msCell(def, v) {
+    if (v == null) return "";
+    const kind = msColumnKind(def);
+    if (kind === "text") return msFmt(def, v);
+    if (!Number.isFinite(Number(v))) return "";
+    return kind === "number" && def.digits != null ? +Number(v).toFixed(def.digits) : Number(v);
+  }
+
+  // A file cell back to the value a filter tests (the reverse of msFmt).
+  function msParseCell(def, text) {
+    const s = text == null ? "" : String(text);
+    if (def.parse) return def.parse(s);
+    if (s === "") return def.type === "set" || def.type === "texts" ? [] : null;
+    const code = (label) => {
+      const hit = msOptions(def).find((o) => o[1] === label) || msOptions(def).find((o) => msNorm(o[1]) === msNorm(label));
+      return hit ? hit[0] : label;
+    };
+    switch (def.type) {
+      case "bool": return /^(yes|true|1)$/i.test(s.trim());
+      case "enum": case "choice": return code(s);
+      case "set": return s.split(MS_LIST_SEP).map(code);
+      case "texts": return s.split(MS_LIST_SEP);
+      case "date": { const t = Date.parse(s.replace(" ", "T")); return Number.isNaN(t) ? null : t; }
+      case "number": { const n = Number(s); return Number.isNaN(n) ? null : n; }
+      default: return s;
+    }
+  }
+
+  function msWkt(geometry) {
+    if (!geometry || !geometry.coordinates) return "";
+    const pt = (c) => `${c[0]} ${c[1]}`;
+    const ring = (r) => "(" + r.map(pt).join(", ") + ")";
+    if (geometry.type === "Point") return `POINT (${pt(geometry.coordinates)})`;
+    if (geometry.type === "LineString") return `LINESTRING ${ring(geometry.coordinates)}`;
+    if (geometry.type === "Polygon") return `POLYGON (${geometry.coordinates.map(ring).join(", ")})`;
+    if (geometry.type === "MultiLineString") return `MULTILINESTRING (${geometry.coordinates.map(ring).join(", ")})`;
+    if (geometry.type === "MultiPolygon") return `MULTIPOLYGON (${geometry.coordinates.map((p) => "(" + p.map(ring).join(", ") + ")").join(", ")})`;
+    return "";
+  }
+
+  // Bounding box of any geometry a datatype can have (geometryBbox + the Multi types).
+  function msBbox(geometry) {
+    if (geometry && geometry.type === "MultiLineString") {
+      const pts = geometry.coordinates.flat();
+      return pts.length ? bboxOfRing(pts) : null;
+    }
+    if (geometry && geometry.type === "MultiPolygon") {
+      const pts = geometry.coordinates.flatMap((p) => p[0] || []);
+      return pts.length ? bboxOfRing(pts) : null;
+    }
+    return geometryBbox(geometry);
+  }
+
+  function msInRegion(geometry, region) {
+    if (geometry && geometry.type === "MultiLineString") return geometry.coordinates.some((line) => region.lineIn(line));
+    if (geometry && geometry.type === "MultiPolygon") {
+      return geometry.coordinates.some((p) => editGeometryInRegion({ type: "Polygon", coordinates: p }, region));
+    }
+    return editGeometryInRegion(geometry, region);
+  }
+
+  // --- Scrape engine ------------------------------------------------------------
+  // What a run needs, worked out once from the flow.
+  function msMakeJob(flow) {
+    msSpeedChoice = flow.speedUnit;
+    const type = MS_TYPES[flow.datatype];
+    const fields = msFieldMap(type);
+    const used = msUsedFields(flow.filters, fields);
+    const detailed = flow.detail === "detailed";
+    // Fields marked `extra` cost further requests: read for Detailed output,
+    // or when a filter block needs them (always, where they are cheap: `enrichAlways`).
+    const extraInFilter = type.fields.some((f) => f.extra && used.has(f.key));
+    const extra = !!type.enrich && (detailed || extraInFilter || !!type.enrichAlways);
+    return {
+      flow, type, fields, used, detailed, extra, extraInFilter,
+      test: msCompile(flow.filters, fields),
+      columns: type.fields.filter((f) => !f.filterOnly && (detailed || f.basic) && (!f.extra || extra)),
+    };
+  }
+
+  // A reader over one raw object: get(key) works out a field's value on first
+  // use, so objects that fail the filter never pay for their other fields.
+  // A field with `from` is worked out from other fields instead of the object.
+  function msReader(type, raw, cx) {
+    const cache = new Map();
+    const get = (key) => {
+      if (cache.has(key)) return cache.get(key);
+      const def = type.byKey.get(key);
+      let v = null;
+      try { v = !def ? null : def.from ? def.from(get) : def.get(raw, cx); } catch (e) { v = null; }
+      if (v === undefined) v = null;
+      cache.set(key, v);
+      return v;
+    };
+    return get;
+  }
+
+  // Every raw attribute as text, for Detailed output ("raw:<name>" columns).
+  function msRawColumns(raw) {
+    const out = {};
+    for (const [k, v] of Object.entries(raw || {})) {
+      if (k === "geometry" || k[0] === "_" || v == null || typeof v === "function") continue;
+      const s = typeof v === "object" ? JSON.stringify(v) : String(v);
+      if (s !== "" && s !== "[]" && s !== "{}") out[k] = s;
+    }
+    return out;
+  }
+
+  function msRecord(job, raw, cx, get) {
+    const type = job.type;
+    const geometry = type.geometry(raw, cx);
+    const box = msBbox(geometry);
+    const center = box ? centroidOfBbox(box) : null;
+    const rec = {
+      id: String(type.id(raw)),
+      uid: String(type.uid ? type.uid(raw) : type.id(raw)),
+      cells: job.columns.map((def) => msCell(def, get(def.key))),
+      lat: center ? +center.lat.toFixed(6) : "",
+      lon: center ? +center.lon.toFixed(6) : "",
+      link: type.link ? type.link(raw, box, cx) : "",
+      regions: [],
+    };
+    if (job.detailed) {
+      rec.wkt = msWkt(geometry);
+      rec.raw = msRawColumns(type.rawOf ? type.rawOf(raw) : raw);
+    }
+    return rec;
+  }
+
+  // Scrape one region: every pass of the datatype, each object deduped across
+  // tiles, tested against the region outline and then the filter blocks.
+  // Returns the matching records, or null when stopped.
+  async function msScrapeRegion(job, prof, passes, api) {
+    const type = job.type;
+    const region = indexPolygon(prof.region.coordinates);
+    const seen = new Set(), records = [], held = [];
+    let pass = null;
+    const collector = {
+      collect(reply, tile, users) {
+        const cx = { users, region, tile, reply, job, pass, ...(pass.context ? pass.context(reply, users) : null) };
+        for (const raw of pass.items(reply, cx)) {
+          if (!raw) continue;
+          if (type.id(raw) == null) continue;
+          // `uid` tells apart kinds whose ids may coincide (the two kinds of Map Suggestion).
+          const key = String(type.uid ? type.uid(raw) : type.id(raw));
+          if (seen.has(key)) continue;
+          seen.add(key);
+          // Tested even in a tile wholly inside the region: replies reach a
+          // little past their box, and a hazard or junction box comes with
+          // its segment wherever it sits.
+          if (!msInRegion(type.geometry(raw, cx), region)) continue;
+          if (job.extra) {
+            // Held for the extra requests. Unless a filter block reads an extra
+            // field, the filter runs now, so only matches are looked up.
+            if (!job.extraInFilter && !job.test(msReader(type, raw, cx))) continue;
+            held.push({ raw, cx: type.keep ? type.keep(cx) : cx });
+            continue;
+          }
+          const get = msReader(type, raw, cx);
+          if (!job.test(get)) continue;
+          records.push(msRecord(job, raw, cx, get));
+          scrapeState.found = scrapeState.foundBefore + records.length;
+        }
+      },
+    };
+    for (pass of passes) {
+      scrapeState.label = pass.label;
+      scrapeState.tilesPending -= pass.tiles.length;
+      if (!await runPass(pass, [collector], api, scrapeState)) return null;
+    }
+    if (job.extra) {
+      scrapeState.phase = "details";
+      const extras = await type.enrich(held, api, job, region);
+      if (!scrapeState.running) return null;
+      for (const item of held) {
+        const cx = { ...item.cx, extras };
+        const get = msReader(type, item.raw, cx);
+        if (!job.extraInFilter || job.test(get)) records.push(msRecord(job, item.raw, cx, get));
+      }
+      scrapeState.phase = "";
+      scrapeState.found = scrapeState.foundBefore + records.length;
+    }
+    return records;
+  }
+
+  // The requests a flow's scrape makes, per region: [{ prof, passes }].
+  function msPlan(flow) {
+    const type = MS_TYPES[flow.datatype];
+    if (!type || flow.input.kind !== "regions") return [];
+    const job = msMakeJob(flow);
+    return flow.input.regions
+      .map((id) => settings.regions.find((r) => r.id === id))
+      .filter((r) => r && r.region && r.region.coordinates)
+      .map((prof) => ({ prof, passes: type.passes(prof, job) }));
+  }
+
+  // Where a field's column is in a CSV's headers (-1 when it has none). A
+  // header may name another unit than the editor is on now ("(km/h)").
+  function msCsvColumn(headers, def) {
+    const want = msNorm(msHeader(def)), label = msNorm(def.label);
+    let at = headers.findIndex((h) => msNorm(h) === want);
+    if (at < 0 && def.unit) at = headers.findIndex((h) => msNorm(h).startsWith(label + " ("));
+    return at;
+  }
+
+  // Does a CSV lack the column(s) a field reads?
+  function msCsvMissing(headers, type, def) {
+    if (def.needs) return def.needs.some((key) => msCsvColumn(headers, type.byKey.get(key)) < 0);
+    return msCsvColumn(headers, def) < 0;
+  }
+
+  // Rows of a previous scrape's CSV that pass the filter blocks.
+  function msFilterCsv(job, csv) {
+    const type = job.type;
+    const fieldAt = new Map(type.fields.filter((def) => !def.from).map((def) => [def.key, msCsvColumn(csv.headers, def)]));
+    const test = msCompile(job.flow.filters, job.fields, new Set(type.fields.filter((def) => msCsvMissing(csv.headers, type, def)).map((def) => def.key)));
+    // A speed column written in the other unit is read in this flow's unit.
+    const toUnit = new Map();
+    for (const def of type.fields) {
+      const unit = def.speed && fieldAt.get(def.key) >= 0 ? /\((mph|km\/h)\)\s*$/i.exec(csv.headers[fieldAt.get(def.key)]) : null;
+      if (unit && unit[1].toLowerCase() !== msSpeedUnit()) toUnit.set(def.key, msSpeedUnit() === "mph" ? (x) => Math.round(x / 1.609344) : (x) => Math.round(x * 1.609344));
+    }
+    const out = [];
+    for (const cells of csv.rows) {
+      const cache = new Map();
+      const get = (key) => {
+        if (cache.has(key)) return cache.get(key);
+        const def = job.fields.get(key);
+        let v = null;
+        if (def && def.from) v = def.from(get);
+        else if (def && fieldAt.get(key) >= 0) {
+          v = msParseCell(def, cells[fieldAt.get(key)]);
+          if (typeof v === "number" && toUnit.has(key)) v = toUnit.get(key)(v);
+        }
+        cache.set(key, v);
+        return v;
+      };
+      if (test(get)) out.push(cells);
+    }
+    return out;
+  }
+
+  // Records -> a table: { header, kinds, rows }, where `kinds` says per column
+  // what its cells are ("text", "number", "date" as epoch ms, "link").
+  // `regionColumn` adds which region(s) each row came from (several regions
+  // in one table).
+  function msTable(job, records, regionColumn) {
+    // The permalink sits up front, where it's at hand on every row.
+    const header = ["Datatype", "ID", "Permalink", ...job.columns.map(msHeader), "Latitude", "Longitude"];
+    const kinds = ["text", "text", "link", ...job.columns.map(msColumnKind), "number", "number"];
+    if (regionColumn) { header.push("Region"); kinds.push("text"); }
+    let rawKeys = [];
+    if (job.detailed) {
+      header.push("Geometry (WKT)");
+      const keys = new Set();
+      for (const r of records) for (const k of Object.keys(r.raw || {})) keys.add(k);
+      rawKeys = [...keys].sort();
+      for (const k of rawKeys) header.push("raw:" + k);
+      while (kinds.length < header.length) kinds.push("text");
+    }
+    const rows = records.map((r) => {
+      const row = [job.type.label, r.id, r.link, ...r.cells, r.lat, r.lon];
+      if (regionColumn) row.push(r.regions.join(MS_LIST_SEP));
+      if (job.detailed) {
+        row.push(r.wkt);
+        for (const k of rawKeys) row.push(r.raw[k] == null ? "" : r.raw[k]);
+      }
+      return row;
+    });
+    return { header, kinds, rows };
+  }
+
+  // The rows kept from an earlier scrape's file as a table: each column typed
+  // again by the field it belongs to, so the output is formatted like a scrape's.
+  function msFileTable(job, csv, rows) {
+    const fieldAt = new Map();
+    for (const def of job.type.fields) if (!def.from) fieldAt.set(msCsvColumn(csv.headers, def), def);
+    const kinds = csv.headers.map((h, i) => {
+      const name = msNorm(h);
+      if (name === "permalink") return "link";
+      if (["latitude", "longitude", "lat", "lon"].includes(name)) return "number";
+      return fieldAt.has(i) ? msColumnKind(fieldAt.get(i)) : "text";
+    });
+    const typed = (kind, text) => {
+      if (text === "" || kind === "text" || kind === "link") return text;
+      const value = kind === "date" ? Date.parse(String(text).replace(" ", "T")) : Number(text);
+      return Number.isFinite(value) ? value : text;
+    };
+    return { header: csv.headers, kinds, rows: rows.map((r) => r.map((cell, i) => typed(kinds[i], cell))) };
+  }
+
+  // A table as a CSV file: dates as local date and time.
+  function msCsvBlob(table) {
+    const dates = table.kinds.map((k, i) => (k === "date" ? i : -1)).filter((i) => i >= 0);
+    const rows = !dates.length ? table.rows : table.rows.map((r) => {
+      const out = r.slice();
+      for (const i of dates) if (typeof out[i] === "number") out[i] = msFmtDate(out[i]);
+      return out;
+    });
+    return new Blob(msCsvParts(table.header, rows), { type: "text/csv;charset=utf-8" });
+  }
+
+  function msStamp() {
+    const d = new Date(), p = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`;
+  }
+
+  // Run a flow to the end: scrape (or filter the earlier file), build the file
+  // and download it. `csv` is the parsed file when the input is a file.
+  async function runScrape(flow, csv) {
+    if (scrapeState.active) return;
+    if (scanState.running) { setStatus("A scan is running; start the scrape when it finishes."); return; }
+    if (optimizeState.running) { setStatus("Optimization is running; start the scrape when it finishes."); return; }
+    const type = MS_TYPES[flow.datatype];
+    if (!type) return;
+    // How the run ended: shown in the status line now and kept on the
+    // Utilities tab, since the status line moves on after a few seconds.
+    const finish = (text) => { scrapeState.last = { text, at: Date.now() }; setStatus(text); };
+    Object.assign(scrapeState, {
+      running: true, active: true, startTime: Date.now(), tilesDone: 0, tilesTotal: 0, tilesPending: 0,
+      label: "", regionName: "", found: 0, foundBefore: 0, phase: "",
+    });
+    const api = createApiClient(() => !scrapeState.running);
+    scrapeState.api = api;
+    statusOverride = null; // an earlier message would hide this run's progress
+    refreshUI();
+    try {
+      const job = msMakeJob(flow);
+      const base = `wme-scrape-${msFileName(type.plural.toLowerCase())}`;
+      // Tables -> the file in the flow's format, downloaded: an Excel
+      // workbook with a sheet per table, or a CSV (a zip of them for several).
+      // False when the run was stopped meanwhile.
+      const save = async (sheets, tag = "") => {
+        let blob, ext = flow.output.file === "csv" ? "csv" : "xlsx";
+        if (ext === "xlsx") blob = await msXlsx(sheets, type.color);
+        else if (sheets.length === 1) blob = msCsvBlob(sheets[0].table);
+        else {
+          const files = [], taken = new Set();
+          for (const sheet of sheets) {
+            let name = msFileName(sheet.name), i = 1;
+            while (taken.has(name.toLowerCase())) name = `${msFileName(sheet.name)}-${++i}`;
+            taken.add(name.toLowerCase());
+            files.push({ name: `${name}.csv`, data: msCsvBlob(sheet.table) });
+          }
+          blob = await msZip(files);
+          ext = "zip";
+        }
+        if (!scrapeState.running) return false;
+        msDownload(blob, `${base}${tag}-${msStamp()}.${ext}`);
+        return true;
+      };
+      if (flow.input.kind === "csv") {
+        const rows = msFilterCsv(job, csv);
+        if (!rows.length) { finish(`Scrape complete: no ${type.plural} in ${csv.name} matched.`); return; }
+        if (!await save([{ name: type.plural, table: msFileTable(job, csv, rows) }], "-filtered")) { finish("Scrape stopped. Nothing was downloaded."); return; }
+        finish(`Scrape complete: ${rows.length} of ${csv.rows.length} ${type.plural} matched. File downloaded.`);
+        return;
+      }
+
+      await refreshWmeInfo();
+      const plan = msPlan(flow);
+      if (!plan.length) { finish("Scrape not started: no region with a scan area is selected."); return; }
+      scrapeState.tilesPending = plan.reduce((n, p) => n + p.passes.reduce((m, pass) => m + pass.tiles.length, 0), 0);
+      const results = []; // [{ name, records }]
+      for (const { prof, passes } of plan) {
+        scrapeState.regionName = plan.length > 1 ? regionLabel(prof) : "";
+        scrapeState.foundBefore = scrapeState.found;
+        const records = await msScrapeRegion(job, prof, passes, api);
+        if (!records) { finish("Scrape stopped. Nothing was downloaded."); return; }
+        results.push({ name: regionLabel(prof), records });
+      }
+      scrapeState.phase = "writing";
+      renderStatus();
+      await yieldToPage();
+
+      let total = results.reduce((n, r) => n + r.records.length, 0);
+      if (!total) { finish(`Scrape complete: no ${type.plural} matched. Nothing to download.`); return; }
+      let sheets;
+      if (results.length > 1 && flow.output.splitRegions) {
+        sheets = results.map((r) => ({ name: r.name, table: msTable(job, r.records, false) }));
+      } else {
+        // One file: an object inside several (overlapping) regions is listed once.
+        const byId = new Map();
+        for (const r of results) {
+          for (const rec of r.records) {
+            const first = byId.get(rec.uid);
+            if (first) first.regions.push(r.name);
+            else { rec.regions = [r.name]; byId.set(rec.uid, rec); }
+          }
+        }
+        total = byId.size;
+        sheets = [{ name: type.plural, table: msTable(job, [...byId.values()], results.length > 1) }];
+      }
+      if (!await save(sheets)) { finish("Scrape stopped. Nothing was downloaded."); return; }
+      finish(`Scrape complete: ${total} ${total === 1 ? type.label : type.plural} in ${fmtDuration(Date.now() - scrapeState.startTime)}. File downloaded.`);
+    } catch (e) {
+      if (e && e.stopped) finish("Scrape stopped. Nothing was downloaded.");
+      else {
+        console.error("[WME Auto Scan] scrape failed", e);
+        // The API client words its errors for scans.
+        finish("Scrape failed: " + String((e && e.message) || e).replace(/ ?Scan stopped; baseline was not updated\./, ""));
+      }
+    } finally {
+      api.abort();
+      scrapeState.api = null;
+      scrapeState.running = false;
+      scrapeState.active = false;
+      scrapeState.phase = "";
+      refreshUI();
+    }
+  }
+
+  function stopScrape() {
+    scrapeState.running = false;
+    if (scrapeState.api) scrapeState.api.abort();
+  }
+
+  // "Segments (12/340)", for the status line and the map status bar.
+  function scrapeProgressLabel() {
+    const type = MS_TYPES[msRunning.datatype];
+    const what = (scrapeState.regionName ? scrapeState.regionName + " · " : "") + (type ? type.plural : "map data");
+    if (scrapeState.phase === "writing") return `${what}: writing file`;
+    if (scrapeState.phase === "details") return `${what}: reading details`;
+    return `${what} (${scrapeState.tilesDone}/${scrapeState.tilesTotal + scrapeState.tilesPending})`;
+  }
+  const msRunning = { datatype: null }; // what the running scrape reads (for its labels)
+
+  // --- Popup --------------------------------------------------------------------
+  // Covers most of the page: presets and detail on the left, then the four
+  // columns of blocks, with Go at the bottom right. Columns are re-rendered
+  // whenever the flow's structure changes; typing inside a block only saves.
+  const msUI = { root: null, flow: null, csv: null, cols: null, side: null, note: null, go: null, pop: null, popAnchor: null, swallowClick: false, renaming: null };
+
+  function openMapScraper() {
+    if (msUI.root || scrapeState.active) return;
+    msUI.flow = msNormalizeFlow(settings.scraper.flow);
+    msUI.csv = null;
+    // Files aren't kept between visits: a flow saved on a CSV starts without one.
+    if (msUI.flow.input.kind === "csv") msUI.flow.input.kind = null;
+    msUI.renaming = null;
+    msUI.cols = {};
+    const col = (id, title) => {
+      msUI.cols[id] = el("div", { class: "was-ms-col-body" });
+      return el("div", { class: "was-ms-col" }, [el("h3", { text: title }), msUI.cols[id]]);
+    };
+    msUI.side = el("div", { class: "was-ms-side" });
+    msUI.note = el("div", { class: "was-ms-note" });
+    msUI.go = el("button", { class: "was-ms-go", text: "Go", onclick: msGo });
+    const modal = el("div", { class: "was-ms-modal", role: "dialog", "aria-label": "Map Scraping", tabindex: "-1" }, [
+      el("div", { class: "was-ms-head" }, [
+        el("h2", { text: "Map Scraping" }),
+        el("button", { class: "was-ms-close", text: "×", title: "Close (your blocks are kept)", onclick: closeMapScraper }),
+      ]),
+      el("div", { class: "was-ms-body" }, [
+        msUI.side,
+        el("div", { class: "was-ms-flow" }, [col("input", "Input"), col("datatype", "Datatype"), col("filter", "Filter"), col("output", "Output")]),
+      ]),
+      el("div", { class: "was-ms-foot" }, [msUI.note, msUI.go]),
+    ]);
+    msUI.root = el("div", { class: "was-ms-overlay" }, [modal]);
+    // Close an open dropdown on any click outside it; a click on the overlay
+    // itself closes the popup.
+    msUI.root.addEventListener("mousedown", (e) => {
+      msUI.swallowClick = false;
+      if (msUI.pop && !msUI.pop.contains(e.target)) {
+        // A click on the dropdown's own button closes it instead of reopening it.
+        msUI.swallowClick = !!(msUI.popAnchor && msUI.popAnchor.contains(e.target));
+        msClosePop();
+      } else if (e.target === msUI.root) closeMapScraper();
+    }, true);
+    // Keep typing away from WME's keyboard shortcuts.
+    for (const type of ["keydown", "keyup", "keypress"]) {
+      msUI.root.addEventListener(type, (e) => {
+        e.stopPropagation();
+        if (type === "keydown" && e.key === "Escape") { if (msUI.pop) msClosePop(); else closeMapScraper(); }
+      });
+    }
+    document.body.appendChild(msUI.root);
+    msRender();
+    modal.focus();
+  }
+
+  function closeMapScraper() {
+    if (!msUI.root) return;
+    msClosePop();
+    msUI.root.remove();
+    msUI.root = null;
+    msUI.csv = null;
+  }
+
+  function msSave() {
+    settings.scraper.flow = JSON.parse(JSON.stringify(msUI.flow));
+    saveSettings();
+  }
+  function msUpdate() { msSave(); msRender(); } // the blocks themselves changed
+  function msTouch() { msSave(); msRenderFoot(); } // a value inside a block changed
+
+  function msClosePop() {
+    if (!msUI.pop) return;
+    msUI.pop.remove();
+    msUI.pop = null;
+    msUI.popAnchor = null;
+  }
+
+  // A dropdown panel under (or above) its button.
+  function msPop(anchor, content) {
+    if (msUI.swallowClick) { msUI.swallowClick = false; return null; }
+    msClosePop();
+    const pop = el("div", { class: "was-ms-pop" }, [content]);
+    msUI.root.appendChild(pop);
+    const a = anchor.getBoundingClientRect(), p = pop.getBoundingClientRect();
+    pop.style.left = Math.max(8, Math.min(a.left, window.innerWidth - p.width - 8)) + "px";
+    pop.style.top = (a.bottom + 4 + p.height > window.innerHeight - 8 ? Math.max(8, a.top - p.height - 4) : a.bottom + 4) + "px";
+    msUI.pop = pop;
+    msUI.popAnchor = anchor;
+    return pop;
+  }
+
+  function msRender() {
+    if (!msUI.root) return;
+    msClosePop();
+    msSpeedChoice = msUI.flow.speedUnit;
+    msRenderSide();
+    msRenderInput();
+    msRenderDatatype();
+    msRenderFilter();
+    msRenderOutput();
+    msRenderFoot();
+  }
+
+  // --- Block building bits ------------------------------------------------------
+  function msBlock(color, children, extraClass) {
+    const closable = children.some((c) => c.classList && c.classList.contains("was-ms-x"));
+    return el("div", { class: "was-ms-block" + (closable ? " was-ms-closable" : "") + (extraClass ? " " + extraClass : ""), style: `--c:${color}` }, children);
+  }
+  function msWord(text) {
+    return el("span", { class: "was-ms-word", text });
+  }
+  function msRemove(title, onclick) {
+    return el("button", { class: "was-ms-x", text: "×", title, onclick });
+  }
+  function msSelect(options, value, onChange) {
+    const select = el("select");
+    for (const [v, label, disabled] of options) {
+      const o = el("option", { value: String(v), text: label });
+      if (disabled) o.disabled = true;
+      select.appendChild(o);
+    }
+    select.value = String(value);
+    select.addEventListener("change", () => onChange(select.value));
+    return select;
+  }
+  function msInput(type, value, onInput, props = {}) {
+    const input = el("input", { type, ...props });
+    input.value = value == null ? "" : String(value);
+    input.addEventListener("input", () => onInput(input.value));
+    return input;
+  }
+  // A big option button (the unpicked state of the Input and Datatype columns).
+  function msChoice(label, color, onclick, hint) {
+    const b = el("button", { class: "was-ms-block was-ms-choice", style: `--c:${color}`, onclick }, [msWord(label)]);
+    if (hint) b.title = hint;
+    return b;
+  }
+  function msAddButton(label, onclick) {
+    return el("button", { class: "was-ms-add", text: "+ " + label, onclick });
+  }
+  function msHint(text) {
+    return el("div", { class: "was-ms-hint", text });
+  }
+
+  // A pill that opens a checklist: pick any number of a field's options.
+  function msMultiPill(def, node) {
+    const options = msOptions(def);
+    const picked = () => (Array.isArray(node.value) ? node.value.map(String) : []);
+    const summary = () => {
+      const p = picked();
+      if (!p.length) return "Any";
+      if (p.length <= 2) return p.map((c) => msLabelOf(def, c)).join(", ");
+      return `${p.length} selected`;
+    };
+    const pill = el("button", { class: "was-ms-pill", text: summary() });
+    pill.addEventListener("click", () => {
+      const list = el("div", { class: "was-ms-checks" });
+      const rows = [];
+      for (const [code, label] of options) {
+        const cb = el("input", { type: "checkbox" });
+        cb.checked = picked().includes(String(code));
+        cb.addEventListener("change", () => {
+          const now = new Set(picked());
+          if (cb.checked) now.add(String(code)); else now.delete(String(code));
+          node.value = options.map((o) => o[0]).filter((c) => now.has(String(c)));
+          pill.textContent = summary();
+          msTouch();
+        });
+        const row = el("label", { class: "was-ms-check" }, [cb, el("span", { text: label })]);
+        rows.push({ row, cb, text: msNorm(label) });
+        list.appendChild(row);
+      }
+      const panel = el("div", { class: "was-ms-menu" });
+      if (options.length > 8) {
+        const search = el("input", { type: "text", placeholder: "Search…" });
+        search.addEventListener("input", () => {
+          const q = msNorm(search.value);
+          for (const r of rows) r.row.style.display = r.text.includes(q) ? "" : "none";
+        });
+        panel.appendChild(search);
+        setTimeout(() => search.focus(), 0);
+      }
+      const setAll = (on) => {
+        for (const r of rows) if (r.row.style.display !== "none") r.cb.checked = on; // only what the search shows
+        node.value = options.filter((o, i) => rows[i].cb.checked).map((o) => o[0]);
+        pill.textContent = summary();
+        msTouch();
+      };
+      panel.appendChild(el("div", { class: "was-ms-menu-tools" }, [
+        el("button", { text: "All", onclick: () => setAll(true) }),
+        el("button", { text: "None", onclick: () => setAll(false) }),
+      ]));
+      panel.appendChild(list);
+      msPop(pill, panel);
+    });
+    return pill;
+  }
+
+  // --- Left panel: presets, output detail and speed unit -----------------------
+  function msRenderSide() {
+    const flow = msUI.flow, kids = [];
+    kids.push(el("h3", { text: "Presets" }));
+    const list = el("div", { class: "was-ms-presets" });
+    for (const p of msPresets()) {
+      const row = el("div", { class: "was-ms-preset" });
+      if (msUI.renaming === p.id) {
+        const input = el("input", { type: "text", maxlength: "40" });
+        input.value = p.name;
+        const done = (keep) => {
+          if (msUI.renaming !== p.id) return;
+          msUI.renaming = null;
+          if (keep && input.value.trim()) { p.name = input.value.trim(); saveSettings(); }
+          msRenderSide();
+        };
+        input.addEventListener("keydown", (e) => { if (e.key === "Enter") done(true); else if (e.key === "Escape") { e.stopPropagation(); done(false); } });
+        input.addEventListener("blur", () => done(true));
+        row.appendChild(input);
+        setTimeout(() => { input.focus(); input.select(); }, 0);
+      } else {
+        row.appendChild(el("button", { class: "was-ms-preset-name", text: p.name, title: "Load this preset", onclick: () => msLoadPreset(p) }));
+        if (!p.builtin) {
+          row.appendChild(el("button", { class: "was-ms-icon", text: "✎", title: "Rename", onclick: () => { msUI.renaming = p.id; msRenderSide(); } }));
+          row.appendChild(el("button", { class: "was-ms-icon", text: "×", title: "Delete this preset", onclick: () => {
+            settings.scraper.presets = settings.scraper.presets.filter((x) => x.id !== p.id);
+            saveSettings();
+            msRenderSide();
+          } }));
+        }
+      }
+      list.appendChild(row);
+    }
+    kids.push(list);
+    const save = msAddButton("Save current as preset", msSavePreset);
+    if (!flow.datatype) { save.disabled = true; save.title = "Pick a datatype first."; }
+    kids.push(save);
+
+    kids.push(el("h3", { text: "Output Detail" }));
+    const detail = el("div", { class: "was-ms-detail" });
+    for (const [value, name, help] of [["basic", "Basic", "Key attributes"], ["detailed", "Detailed", "Everything. May take longer."]]) {
+      const radio = el("input", { type: "radio", name: "was-ms-detail" });
+      radio.checked = flow.detail === value;
+      radio.addEventListener("change", () => { flow.detail = value; msUpdate(); });
+      detail.appendChild(el("label", { class: "was-ms-radio" + (flow.detail === value ? " on" : "") }, [radio, el("span", {}, [el("b", { text: name }), el("small", { text: help })])]));
+    }
+    kids.push(detail);
+
+    // Speeds in the filter blocks and the CSV; follows the editor until picked.
+    kids.push(el("h3", { text: "Speed Unit" }));
+    const units = el("div", { class: "was-ms-units" });
+    for (const unit of ["km/h", "mph"]) {
+      units.appendChild(el("button", { class: "was-ms-unit" + (msSpeedUnit() === unit ? " on" : ""), text: unit, onclick: () => { flow.speedUnit = unit; msUpdate(); } }));
+    }
+    kids.push(units);
+    msUI.side.replaceChildren(...kids);
+  }
+
+  function msSavePreset() {
+    const flow = msUI.flow;
+    if (!flow.datatype) return;
+    const base = MS_TYPES[flow.datatype].plural;
+    const taken = new Set(msPresets().map((p) => p.name));
+    let name = base, n = 1;
+    while (taken.has(name)) name = `${base} (${++n})`;
+    const preset = { id: "p" + Date.now().toString(36) + (msSeq++).toString(36), name, flow: JSON.parse(JSON.stringify(flow)) };
+    // A CSV can't be stored; the preset keeps the rest.
+    if (preset.flow.input.kind === "csv") preset.flow.input = { kind: null, regions: [] };
+    settings.scraper.presets.push(preset);
+    saveSettings();
+    msUI.renaming = preset.id; // straight into naming it
+    msRenderSide();
+  }
+
+  // A preset replaces the blocks. Its regions are used when they still exist;
+  // otherwise (and for the built-in presets) the current input stays.
+  function msLoadPreset(preset) {
+    const loaded = msNormalizeFlow(preset.flow);
+    const current = msUI.flow;
+    if (current.input.kind === "csv") {
+      // The CSV decides the datatype; a preset for another one doesn't apply.
+      if (loaded.datatype !== current.datatype) { msUI.note.textContent = `That preset is for another datatype than ${msUI.csv ? msUI.csv.name : "the file"}.`; return; }
+      loaded.input = current.input;
+    } else if (!loaded.input.kind) loaded.input = current.input;
+    if (loaded.datatype && !loaded.filters.length && !(preset.flow.filters || []).length) loaded.filters = msStarterFilters(loaded.datatype);
+    msUI.flow = loaded;
+    msUpdate();
+  }
+
+  // --- Input column -------------------------------------------------------------
+  function msUsableRegions() {
+    return settings.regions.filter((r) => r.region && r.region.coordinates);
+  }
+
+  function msRenderInput() {
+    const flow = msUI.flow, input = flow.input, kids = [];
+    const usable = msUsableRegions();
+    if (!input.kind) {
+      const scan = msChoice("Scan a region", MS_COLORS.input, () => {
+        const sel = selectedRegion();
+        input.kind = "regions";
+        input.regions = [(usable.find((r) => r.id === sel.id) || usable[0]).id];
+        msUpdate();
+      });
+      if (!usable.length) { scan.disabled = true; scan.title = "No region has a scan area yet. Add one on the Regions tab."; }
+      kids.push(scan);
+      kids.push(msChoice("Filter a previous scrape", MS_COLORS.input, msPickCsv, "Filter the Excel or CSV file of an earlier scrape"));
+      if (!usable.length) kids.push(msHint("No region has a scan area yet. Add one on the Regions tab."));
+    } else if (input.kind === "regions") {
+      input.regions.forEach((id, i) => {
+        const options = usable.filter((r) => r.id === id || !input.regions.includes(r.id)).map((r) => [r.id, regionLabel(r)]);
+        const select = msSelect(options, id, (v) => { input.regions[i] = v; msUpdate(); });
+        kids.push(msBlock(MS_COLORS.input, [msWord("Scan region"), select, msRemove("Remove this region", () => {
+          input.regions.splice(i, 1);
+          if (!input.regions.length) input.kind = null;
+          msUpdate();
+        })]));
+      });
+      if (input.regions.length < usable.length) {
+        kids.push(msAddButton("Add region", () => {
+          input.regions.push(usable.find((r) => !input.regions.includes(r.id)).id);
+          msUpdate();
+        }));
+      }
+    } else {
+      const csv = msUI.csv;
+      kids.push(msBlock(MS_COLORS.input, [
+        msWord("Filter file"),
+        el("span", { class: "was-ms-value", text: csv ? csv.name : "no file", title: csv ? csv.name : "" }),
+        msRemove("Remove this file", () => { msUI.csv = null; input.kind = null; msUpdate(); }),
+      ]));
+      if (csv) kids.push(msHint(`${csv.rows.length.toLocaleString()} rows`));
+    }
+    msUI.cols.input.replaceChildren(...kids);
+  }
+
+  // Choose the Excel or CSV file of an earlier scrape. Its Datatype column decides (and
+  // locks) the datatype; filters then test its columns.
+  function msPickCsv() {
+    const file = el("input", { type: "file", accept: ".xlsx,.csv,text/csv," + MS_XLSX_TYPE, style: "display:none" });
+    file.addEventListener("change", async () => {
+      const f = file.files && file.files[0];
+      file.remove();
+      if (!f || !msUI.root) return;
+      try {
+        const bytes = new Uint8Array(await f.arrayBuffer());
+        let headers, rows;
+        if (bytes[0] === 0x50 && bytes[1] === 0x4b) ({ headers, rows } = await msParseXlsx(bytes)); // "PK": a zip, so Excel
+        else { rows = msParseCsv(new TextDecoder().decode(bytes)); headers = rows.shift() || []; }
+        const at = headers.findIndex((h) => msNorm(h) === "datatype");
+        const label = at >= 0 && rows.length ? msNorm(rows[0][at]) : "";
+        const typeKey = Object.keys(MS_TYPES).find((k) => msNorm(MS_TYPES[k].label) === label);
+        if (!typeKey) throw new Error(rows.length ? "it isn't a Map Scraping file (no Datatype column)." : "it has no rows.");
+        const flow = msUI.flow;
+        msUI.csv = { name: f.name, headers, rows };
+        flow.input = { kind: "csv", regions: [] };
+        if (flow.datatype !== typeKey) { flow.datatype = typeKey; flow.filters = msStarterFilters(typeKey); }
+        msUpdate();
+      } catch (e) {
+        msUI.note.textContent = `Couldn't use ${f.name}: ${e.message}`;
+      }
+    });
+    msUI.root.appendChild(file);
+    file.click();
+  }
+
+  // --- Datatype column ----------------------------------------------------------
+  // Picking, changing or removing the datatype wipes the filter column: the
+  // filters belong to the datatype.
+  function msSetDatatype(key) {
+    msUI.flow.datatype = key;
+    msUI.flow.filters = key ? msStarterFilters(key) : [];
+    msUpdate();
+  }
+
+  function msRenderDatatype() {
+    const flow = msUI.flow, kids = [];
+    const type = MS_TYPES[flow.datatype];
+    if (!type) {
+      for (const [key, t] of Object.entries(MS_TYPES)) kids.push(msChoice(t.label, t.color, () => msSetDatatype(key), t.hint));
+    } else {
+      const parts = [msWord("Scrape"), el("span", { class: "was-ms-value", text: type.plural })];
+      if (flow.input.kind !== "csv") parts.push(msRemove("Change datatype (clears the filters)", () => msSetDatatype(null)));
+      kids.push(msBlock(type.color, parts));
+      if (flow.input.kind === "csv") kids.push(msHint("Set by the file."));
+      else if (type.note) kids.push(msHint(type.note));
+    }
+    msUI.cols.datatype.replaceChildren(...kids);
+  }
+
+  // --- Filter column ------------------------------------------------------------
+  // The fields the add menu offers: all of the datatype's, or for a CSV only
+  // the ones it has a column for.
+  function msAvailable(type) {
+    const csv = msUI.flow.input.kind === "csv" ? msUI.csv : null;
+    return type.fields.map((def) => ({ def, missing: !!csv && msCsvMissing(csv.headers, type, def) }));
+  }
+
+  function msRenderFilter() {
+    const flow = msUI.flow, type = MS_TYPES[flow.datatype];
+    if (!type) { msUI.cols.filter.replaceChildren(msHint("Pick a datatype to add filters.")); return; }
+    msUI.cols.filter.replaceChildren(...msNodeList(flow.filters, type, 0));
+  }
+
+  function msNodeList(list, type, depth) {
+    const kids = list.map((node) => (node.group ? msGroupBlock(node, list, type, depth) : msFilterBlock(node, list, type)));
+    const add = msAddButton("Add filter", () => msOpenAddMenu(add, list, type, depth));
+    kids.push(add);
+    return kids;
+  }
+
+  // "Any of these" / "None of these": a block holding blocks.
+  function msGroupBlock(node, list, type, depth) {
+    const head = el("div", { class: "was-ms-group-head" }, [
+      msSelect([["any", "Any of these"], ["none", "None of these"]], node.group, (v) => { node.group = v; msTouch(); }),
+      msRemove("Remove this group", () => { list.splice(list.indexOf(node), 1); msUpdate(); }),
+    ]);
+    return el("div", { class: "was-ms-group", style: `--c:${MS_COLORS.group}` }, [head, el("div", { class: "was-ms-group-body" }, msNodeList(node.children, type, depth + 1))]);
+  }
+
+  // What a block's empty box asks for: the field's own `hint`, else its kind of value.
+  function msPlaceholder(def, node) {
+    if (node.op === "re") return "Regex";
+    return def.hint || (def.type === "number" ? "Number" : "Text");
+  }
+
+  function msFilterBlock(node, list, type) {
+    const def = type.byKey.get(node.field);
+    const parts = [msWord(def.label)];
+    const csv = msUI.flow.input.kind === "csv" ? msUI.csv : null;
+    const reblock = () => msUpdate();
+    if (def.ways) parts.push(msSelect(MS_WAYS, node.way || "both", (v) => { node.way = v; msTouch(); }));
+
+    if (def.editor) def.editor(node, parts, msTouch, reblock);
+    else if (def.type === "bool") parts.push(msSelect(MS_OPS.bool, node.op, (v) => { node.op = v; msTouch(); }));
+    else if (def.type === "choice") parts.push(msSelect(msOptions(def), node.value, (v) => { node.value = v; msTouch(); }));
+    else {
+      const ops = def.ops || MS_OPS[def.type];
+      parts.push(msSelect(ops, node.op, (v) => {
+        const was = node.op;
+        node.op = v;
+        // Switching to or from a two-value or no-value operator changes the inputs.
+        const shape = (op) => (MS_NO_VALUE.has(op) ? 0 : op === "between" ? 2 : op === "last" || op === "older" ? 3 : 1);
+        if (shape(was) === shape(v) && (was === "re") !== (v === "re")) reblock(); // the box's hint changes
+        else if (shape(was) !== shape(v)) { node.value = shape(v) === 2 ? ["", ""] : shape(v) === 3 ? "7" : def.type === "enum" || def.type === "set" ? node.value : ""; reblock(); }
+        else msTouch();
+      }));
+      if (!MS_NO_VALUE.has(node.op)) {
+        if (def.type === "enum" || def.type === "set") parts.push(msMultiPill(def, node));
+        else if (def.type === "number") {
+          if (node.op === "between") {
+            const v = Array.isArray(node.value) ? node.value : (node.value = ["", ""]);
+            parts.push(msInput("number", v[0], (x) => { v[0] = x; msTouch(); }, { class: "was-ms-num", placeholder: "From" }), msWord("and"), msInput("number", v[1], (x) => { v[1] = x; msTouch(); }, { class: "was-ms-num", placeholder: "To" }));
+          } else parts.push(msInput("number", node.value, (x) => { node.value = x; msTouch(); }, { class: "was-ms-num", placeholder: msPlaceholder(def, node) }));
+          if (def.unit) parts.push(msWord(typeof def.unit === "function" ? def.unit() : def.unit));
+        } else if (def.type === "date") {
+          if (node.op === "last" || node.op === "older") {
+            parts.push(msInput("number", node.value, (x) => { node.value = x; msTouch(); }, { class: "was-ms-num", min: "0", placeholder: "Days" }), msWord("days"));
+          } else if (node.op === "between") {
+            const v = Array.isArray(node.value) ? node.value : (node.value = ["", ""]);
+            parts.push(msInput("date", v[0], (x) => { v[0] = x; msTouch(); }), msWord("and"), msInput("date", v[1], (x) => { v[1] = x; msTouch(); }));
+          } else parts.push(msInput("date", node.value, (x) => { node.value = x; msTouch(); }));
+        } else {
+          parts.push(msInput("text", node.value, (x) => { node.value = x; msTouch(); }, { placeholder: msPlaceholder(def, node), class: "was-ms-text" }));
+        }
+      }
+    }
+    parts.push(msRemove("Remove this filter", () => { list.splice(list.indexOf(node), 1); msUpdate(); }));
+    const block = msBlock(type.color, parts, def.wide ? "was-ms-wide" : "");
+    if (csv && msCsvMissing(csv.headers, type, def)) {
+      block.classList.add("was-ms-off");
+      block.title = `${csv.name} has no "${def.label}" column, so this filter matches nothing.`;
+    }
+    return block;
+  }
+
+  // The "+ Add filter" menu: every field of the datatype, grouped, searchable.
+  function msOpenAddMenu(anchor, list, type, depth) {
+    const panel = el("div", { class: "was-ms-menu" });
+    const search = el("input", { type: "text", placeholder: "Search filters…" });
+    panel.appendChild(search);
+    const body = el("div", { class: "was-ms-menu-list" });
+    panel.appendChild(body);
+    const items = [];
+    const add = (node) => { list.push(node); msUpdate(); };
+    const groups = new Map(); // group name -> its entries, groups in first-seen order
+    const entry = (label, groupName, onclick, disabledWhy) => {
+      if (!groups.has(groupName)) groups.set(groupName, []);
+      groups.get(groupName).push({ label, onclick, disabledWhy });
+    };
+    const present = new Set(list.filter((n) => !n.group).map((n) => n.field));
+    for (const { def, missing } of msAvailable(type)) {
+      if (def.outputOnly) continue;
+      const why = missing ? "Not in this file." : def.once && present.has(def.key) ? "Already added." : "";
+      entry(def.label, def.group || "Attributes", () => add(msNewNode(def)), why);
+    }
+    if (depth < 1) {
+      entry("Any of these (group)", "Groups", () => add({ id: "g" + Date.now().toString(36) + (msSeq++).toString(36), group: "any", children: [] }));
+      entry("None of these (group)", "Groups", () => add({ id: "g" + Date.now().toString(36) + (msSeq++).toString(36), group: "none", children: [] }));
+    }
+    for (const [groupName, entries] of groups) {
+      const head = el("div", { class: "was-ms-menu-group", text: groupName });
+      body.appendChild(head);
+      items.push({ node: head, head: true, group: groupName });
+      for (const { label, onclick, disabledWhy } of entries) {
+        const b = el("button", { class: "was-ms-menu-item", text: label, onclick });
+        if (disabledWhy) { b.disabled = true; b.title = disabledWhy; }
+        body.appendChild(b);
+        items.push({ node: b, text: msNorm(label + " " + groupName), group: groupName });
+      }
+    }
+    search.addEventListener("input", () => {
+      const q = msNorm(search.value);
+      const shown = new Set();
+      for (const it of items) if (!it.head) { const on = it.text.includes(q); it.node.style.display = on ? "" : "none"; if (on) shown.add(it.group); }
+      for (const it of items) if (it.head) it.node.style.display = shown.has(it.group) ? "" : "none";
+    });
+    search.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter") return;
+      const first = items.find((it) => !it.head && it.node.style.display !== "none" && !it.node.disabled);
+      if (first) first.node.click();
+    });
+    if (msPop(anchor, panel)) setTimeout(() => search.focus(), 0);
+  }
+
+  // --- Output column ------------------------------------------------------------
+  function msRenderOutput() {
+    const flow = msUI.flow, kids = [];
+    const parts = [msWord("Save as"), msSelect([["xlsx", "Excel"], ["csv", "CSV"]], flow.output.file, (v) => { flow.output.file = v; msUpdate(); })];
+    if (flow.input.kind === "regions" && flow.input.regions.length > 1) {
+      const cb = el("input", { type: "checkbox" });
+      cb.checked = !!flow.output.splitRegions;
+      cb.addEventListener("change", () => { flow.output.splitRegions = cb.checked; msTouch(); });
+      const csv = flow.output.file === "csv";
+      parts.push(el("label", { class: "was-ms-line", title: csv ? "One CSV per region, downloaded together as a .zip" : "One sheet per region in the Excel file" }, [cb, el("span", { text: csv ? "One file per region (.zip)" : "One sheet per region" })]));
+    }
+    kids.push(msBlock(MS_COLORS.output, parts));
+    msUI.cols.output.replaceChildren(...kids);
+  }
+
+  // --- Footer: what Go will do, or why it can't yet -------------------------------
+  function msProblem(flow) {
+    if (!flow.input.kind) return "Choose an input.";
+    if (flow.input.kind === "csv" && !msUI.csv) return "Choose a file.";
+    if (!flow.datatype) return "Choose a datatype.";
+    const badRegex = msBadRegex(flow.filters, msFieldMap(MS_TYPES[flow.datatype]));
+    if (badRegex) return `The regex in the ${badRegex} filter isn't valid.`;
+    if (scanState.running) return "A scan is running; wait for it to finish.";
+    if (optimizeState.running) return "Optimization is running; wait for it to finish.";
+    return null;
+  }
+
+  function msRenderFoot() {
+    const flow = msUI.flow;
+    const problem = msProblem(flow);
+    msUI.go.disabled = !!problem;
+    if (problem) { msUI.note.textContent = problem; return; }
+    const type = MS_TYPES[flow.datatype];
+    if (flow.input.kind === "csv") { msUI.note.textContent = `${type.plural} from ${msUI.csv.name}`; return; }
+    const regions = flow.input.regions.length;
+    msUI.note.textContent = `${type.plural} · ${regions} region${regions === 1 ? "" : "s"}`;
+  }
+
+  // Go: close the popup and run; progress shows in the script tab's status
+  // line and the bar over the map.
+  function msGo() {
+    const flow = JSON.parse(JSON.stringify(msUI.flow));
+    if (msProblem(flow)) return;
+    const csv = msUI.csv;
+    msSave();
+    closeMapScraper();
+    msRunning.datatype = flow.datatype;
+    runScrape(flow, csv);
+  }
+
+  // Sidebar: the Utilities tab.
+  function buildUtilitiesSection() {
+    const sec = el("div", { class: "was-section" });
+    sec.appendChild(el("h3", { text: "Utilities" }));
+    const open = el("button", { class: "was-btn", text: "Map Scraping", title: "Export map data to an Excel or CSV file", onclick: openMapScraper });
+    const btns = [open];
+    if (scrapeState.active) {
+      open.disabled = true;
+      const stop = el("button", { class: "was-btn danger", text: scrapeState.running ? "Stop" : "Stopping…", title: "Stop the running scrape. Nothing is downloaded.", onclick: () => { stopScrape(); refreshUI(); } });
+      if (!scrapeState.running) stop.disabled = true;
+      btns.push(stop);
+    }
+    sec.appendChild(el("div", { class: "was-btns" }, btns));
+    if (scrapeState.last && !scrapeState.active) {
+      const at = new Date(scrapeState.last.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      sec.appendChild(el("div", { class: "was-muted", style: "margin-top:8px; padding-top:8px; border-top:1px solid var(--was-border)", text: `${at} · ${scrapeState.last.text}` }));
+    }
+    return sec;
+  }
+
+  // --- Datatypes ------------------------------------------------------------------
+  // Each datatype declares where its objects come from (`passes`, in the same
+  // shape runPass takes, plus `items` to pick its objects out of a reply) and
+  // its fields. A field is { key, label, type, get(raw, cx) }: `label` is the
+  // name WME's own panels use, `basic` puts it in Basic output, `group` files
+  // it in the Add filter menu. Request sizes come from live tests (2026-11-27,
+  // Victoria and Vancouver BC):
+  //  - roads carry their hazards, junction boxes, nodes and turns with them,
+  //    whatever else is asked for, and only for the road types requested;
+  //  - places are complete up to 0.09° per side, like minor roads, and thinned
+  //    past it (0.14° returned 367 of 6298);
+  //  - map notes are complete at 1° (792 in one reply) and refused at 2°;
+  //  - a closures reply also lists turn closures and the events they belong to;
+  //  - issues come from the Issue Tracker search the scans use (searchIssues),
+  //    which caps each kind at about 500 per reply, so a full reply is split.
+  const MS_TYPES = {};
+  let msSpeedChoice = null; // the Speed unit of the open popup or the running scrape (null: the editor's)
+  const MS_NOTE_TILE_DEG = 1;
+  const MS_CLOSURE_ROAD_DEG = 0.02; // boxes for looking up the roads under closures
+
+  // A WME label table (I18n) as options, sorted by label.
+  function msI18n(path) {
+    try {
+      const I = PAGE.I18n;
+      let v = I.translations[typeof I.currentLocale === "function" ? I.currentLocale() : I.locale];
+      for (const part of path.split(".")) v = v[part];
+      return v == null ? null : v;
+    } catch (e) { return null; }
+  }
+  function msI18nOptions(path) {
+    const table = msI18n(path);
+    if (!table || typeof table !== "object") return [];
+    return Object.entries(table).filter(([, label]) => typeof label === "string").sort((a, b) => a[1].localeCompare(b[1]));
+  }
+
+  // Address lists of one reply, by id, and a street id's names through them.
+  function msPlaces(reply) {
+    const byId = (list) => new Map(((list && list.objects) || []).map((o) => [o.id, o]));
+    return { streets: byId(reply.streets), cities: byId(reply.cities), states: byId(reply.states), countries: byId(reply.countries), addresses: new Map() };
+  }
+  function msAddress(cx, streetID) {
+    if (cx.addresses.has(streetID)) return cx.addresses.get(streetID);
+    const street = cx.streets.get(streetID);
+    const out = { street: street && !street.isEmpty ? street.name || "" : "", ...msCityNames(cx, street ? street.cityID : null) };
+    cx.addresses.set(streetID, out);
+    return out;
+  }
+  function msCityNames(cx, cityID) {
+    const city = cx.cities.get(cityID);
+    const state = city && cx.states.get(city.stateID), country = city && cx.countries.get(city.countryID);
+    return { city: city && !city.isEmpty ? city.name || "" : "", state: (state && state.name) || "", country: (country && country.name) || "" };
+  }
+
+  // WME shows a lock rank as rank + 1; staff locks read as 6.
+  function msLock(rank) {
+    return Math.min(6, (Number(rank) || 0) + 1);
+  }
+  // editPermalinkBase() for the current permalink, worked out once: a scrape
+  // builds a link per row.
+  let msLinkBaseMemo = ["", ""];
+  function msLinkBase() {
+    if (msLinkBaseMemo[0] !== wme.permalink) msLinkBaseMemo = [wme.permalink, editPermalinkBase()];
+    return msLinkBaseMemo[1];
+  }
+  function msLink(key, id, box) {
+    return objectPermalink(msLinkBase(), key, id, box && (box[0] === box[2] ? box : padBbox(box, 0.15)));
+  }
+
+  // Fields every datatype shares: who made and last changed the object.
+  function msAuditFields(basic = ["updatedBy", "updatedOn"]) {
+    const user = (k) => (raw, cx) => cx.users.get(raw[k]) || (raw[k] == null ? "" : String(raw[k]));
+    const date = (k) => (raw) => toEpochMs(raw[k]);
+    return [
+      { key: "createdBy", label: "Created By", hint: "Username", type: "text", get: user("createdBy") },
+      { key: "createdOn", label: "Created On", type: "date", get: date("createdOn") },
+      { key: "updatedBy", label: "Updated By", hint: "Username", type: "text", get: user("updatedBy") },
+      { key: "updatedOn", label: "Updated On", type: "date", get: date("updatedOn") },
+    ].map((f) => ({ ...f, group: "Editing", basic: basic.includes(f.key) }));
+  }
+
+  function msDefineType(key, type) {
+    type.key = key;
+    type.byKey = new Map(type.fields.map((f) => [f.key, f]));
+    MS_TYPES[key] = type;
+  }
+
+  // The road boxes of a region (only those with roads once it's optimized),
+  // read with every road type: segments, hazards and junction boxes.
+  function msRoadPass(prof, label, items) {
+    return {
+      label, tiles: editTiles(prof.region.coordinates, loadMask(prof.region)),
+      fetch: (api, tile) => api.features(tile.box, { roadTypes: ALL_ROAD_TYPES }),
+      items, context: msPlaces,
+    };
+  }
+
+  // --- Lanes ----------------------------------------------------------------------
+  // Lane guidance lives on the turns out of a segment end: each turn covers
+  // lanes fromLaneIndex..toLaneIndex (0 is the leftmost) and points at an
+  // angle, negative to the left. A segment's lanes are, per direction, the
+  // arrows of every turn covering each lane.
+  const MS_ARROWS = [
+    [-180, "↶", "U-turn left"], [-135, "↙", "Sharp left"], [-90, "←", "Turn left"], [-45, "↖", "Slight left"], [0, "↑", "Straight"],
+    [45, "↗", "Slight right"], [90, "→", "Turn right"], [135, "↘", "Sharp right"], [180, "↷", "U-turn right"],
+  ];
+  const MS_ARROW_GLYPH = new Map(MS_ARROWS.map((a) => [a[0], a[1]]));
+  const MS_ARROW_ANGLE = new Map(MS_ARROWS.map((a) => [a[1], a[0]]));
+  const MS_LANE_NONE = "·"; // a lane no turn uses
+  const MS_MAX_LANES = 10;
+
+  function msLanes(seg, connections) {
+    const side = (dir, count) => {
+      if (!count) return null;
+      const lanes = Array.from({ length: count }, () => []);
+      for (const turn of Object.values((connections && connections[seg.id + dir]) || {})) {
+        const l = turn && typeof turn === "object" ? turn.lanes : null;
+        if (!l) continue;
+        const angle = l.angleOverride != null ? l.angleOverride : l.laneArrowAngle;
+        for (let i = Math.max(0, l.fromLaneIndex); i <= l.toLaneIndex && i < count; i++) if (!lanes[i].includes(angle)) lanes[i].push(angle);
+      }
+      for (const l of lanes) l.sort((a, b) => a - b);
+      return lanes;
+    };
+    const fwd = side("f", seg.fwdLaneCount), rev = side("r", seg.revLaneCount);
+    return fwd || rev ? { fwd, rev } : null;
+  }
+
+  // "A→B: ← ↑ ↑→; B→A: ↑ ↑" and back.
+  function msLanesText(v) {
+    const side = (lanes) => lanes.map((l) => l.map((a) => MS_ARROW_GLYPH.get(a) || "?").join("") || MS_LANE_NONE).join(" ");
+    return [v.fwd && "A→B: " + side(v.fwd), v.rev && "B→A: " + side(v.rev)].filter(Boolean).join("; ");
+  }
+  function msLanesParse(text) {
+    const out = { fwd: null, rev: null };
+    for (const part of String(text).split(";")) {
+      const m = /^\s*(A→B|B→A):\s*(.*)$/.exec(part);
+      if (!m) continue;
+      out[m[1] === "A→B" ? "fwd" : "rev"] = m[2].trim().split(/\s+/).map((lane) => [...lane].map((g) => MS_ARROW_ANGLE.get(g)).filter((a) => a != null));
+    }
+    return out.fwd || out.rev ? out : null;
+  }
+
+  // A lane as the editor's own lane sign. The sign is WME's: its stylesheet
+  // styles `.lane-arrow` (blue plate, white `.arrow-line` / `.arrow-tip`, the
+  // `.uturn` and `.small-uturn` pictures), so nothing of it is redrawn or
+  // copied here. WME has no pictures for the other arrows; it draws each as a
+  // line from the foot of the sign through these points, as done here.
+  const MS_SIGN_FOOT = [13, 30];
+  const MS_SIGN_LINES = { // angle -> [bend, end, end when the lane also goes straight]
+    "-135": [[13, 19], [5, 26]], "-90": [[13, 19], [5, 19]], "-45": [[13, 20], [5, 11], [6, 13]], 0: [null, [13, 11]],
+    45: [[13, 20], [21, 11], [20, 13]], 90: [[13, 19], [21, 19]], 135: [[13, 19], [21, 26]],
+  };
+  let msSignSeq = 0;
+  function msLaneSign(angles, extraClass) {
+    const svgEl = (tag, attrs) => {
+      const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+      for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+      return node;
+    };
+    const uturn = angles.find((a) => Math.abs(a) === 180);
+    const small = uturn != null && angles.length > 1;
+    const sign = el("div", { class: "lane-arrow" + (small ? " has-small-uturn" : "") + (uturn > 0 ? " right-uturn" : "") + (extraClass ? " " + extraClass : "") });
+    if (uturn != null && !small) { sign.appendChild(el("i", { class: "uturn" })); return sign; }
+    if (angles.length) {
+      const tip = "was-ms-tip-" + (msSignSeq++);
+      const svg = svgEl("svg", { width: 26, height: 38 });
+      // Arrows that all lean one way sit a little to the other side of the sign.
+      const lean = angles.some((a) => a !== 0) ? (angles.every((a) => a >= 0) ? -3 : angles.every((a) => a <= 0) ? 3 : 0) : 0;
+      if (lean) svg.style.transform = `translateX(${lean}px)`;
+      const marker = svgEl("marker", { id: tip, markerWidth: 2, markerHeight: 2, refX: 1, refY: 1, viewBox: "0 0 2 2", orient: "auto" });
+      marker.appendChild(svgEl("polygon", { points: "0,0 0,2 2,1", class: "arrow-tip", "stroke-linejoin": "round" }));
+      const defs = svgEl("defs", {});
+      defs.appendChild(marker);
+      svg.appendChild(defs);
+      for (const angle of angles) {
+        const line = MS_SIGN_LINES[angle];
+        if (!line) continue;
+        const end = line[2] && angles.includes(0) ? line[2] : line[1];
+        const points = [MS_SIGN_FOOT, line[0], end].filter(Boolean).map((p) => p.join(",")).join(" ");
+        svg.appendChild(svgEl("polyline", { points, class: "arrow-line", fill: "none", "stroke-width": 3, "stroke-linecap": "round", "stroke-linejoin": "round", "marker-end": `url(#${tip})` }));
+      }
+      sign.appendChild(svg);
+    }
+    if (small) sign.appendChild(el("i", { class: "small-uturn" }));
+    return sign;
+  }
+
+  const MS_LANES_FIELD = {
+    key: "lanes", label: "Lane Guidance", type: "lanes", group: "Lanes", wide: true,
+    get: (raw, cx) => msLanes(raw, cx.reply.connections),
+    format: msLanesText, parse: msLanesParse,
+    fresh: () => ({ op: "is", value: { dir: "any", mode: "exact", lanes: [[], []] } }),
+    valid: (v) => !!v && typeof v === "object" && Array.isArray(v.lanes) && v.lanes.length > 0 && v.lanes.length <= MS_MAX_LANES && v.lanes.every(Array.isArray),
+    active: (node) => !!(node.value && Array.isArray(node.value.lanes) && node.value.lanes.length),
+    // Matches a direction with exactly this many lanes whose arrows fit: an
+    // empty lane accepts anything; "exactly" wants the same arrows, "at
+    // least" allows more.
+    compile(node) {
+      const { dir, mode } = node.value;
+      const want = node.value.lanes.map((l) => l.map(Number));
+      const fits = (lanes) => !!lanes && lanes.length === want.length &&
+        want.every((w, i) => !w.length || (w.every((a) => lanes[i].includes(a)) && (mode === "has" || lanes[i].length === w.length)));
+      return (v) => !!v && ((dir !== "rev" && fits(v.fwd)) || (dir !== "fwd" && fits(v.rev)));
+    },
+    // The visual editor: direction, a lane count stepper and one cell per
+    // lane; clicking a cell picks its arrows.
+    editor(node, parts, touch, reblock) {
+      const value = node.value;
+      parts.push(msSelect([["any", "Either way"], ["fwd", "A → B"], ["rev", "B → A"]], value.dir, (v) => { value.dir = v; touch(); }));
+      const step = (by) => () => {
+        const n = Math.max(1, Math.min(MS_MAX_LANES, value.lanes.length + by));
+        while (value.lanes.length < n) value.lanes.push([]);
+        value.lanes.length = n;
+        reblock();
+      };
+      parts.push(el("span", { class: "was-ms-stepper" }, [
+        el("button", { text: "−", title: "One lane fewer", onclick: step(-1) }),
+        el("span", { text: String(value.lanes.length) }),
+        el("button", { text: "+", title: "One more lane", onclick: step(1) }),
+      ]));
+      const road = el("span", { class: "was-ms-lanes" });
+      value.lanes.forEach((lane, i) => {
+        // A lane with no arrows picked accepts any: a grey sign saying so.
+        const show = () => {
+          if (!lane.length) return el("div", { class: "lane-arrow grey-arrow was-ms-lane-any", text: "any" });
+          return msLaneSign(MS_ARROWS.map((a) => a[0]).filter((a) => lane.includes(a)));
+        };
+        const cell = el("button", { class: "was-ms-lane", title: `Lane ${i + 1} from the left: click to pick its arrows` }, [show()]);
+        cell.addEventListener("click", () => {
+          const panel = el("div", { class: "was-ms-menu was-ms-arrows" });
+          for (const [angle, , name] of MS_ARROWS) {
+            const sign = msLaneSign([angle], lane.includes(angle) ? "" : "grey-arrow");
+            const b = el("button", { class: "was-ms-arrow", title: name }, [sign]);
+            b.addEventListener("click", () => {
+              const at = lane.indexOf(angle);
+              if (at >= 0) lane.splice(at, 1); else lane.push(angle);
+              sign.classList.toggle("grey-arrow", at >= 0);
+              cell.replaceChildren(show());
+              touch();
+            });
+            panel.appendChild(b);
+          }
+          msPop(cell, panel);
+        });
+        road.appendChild(cell);
+      });
+      parts.push(road);
+      parts.push(msSelect([["exact", "exactly"], ["has", "at least"]], value.mode, (v) => { value.mode = v; touch(); }));
+    },
+  };
+
+  // --- Segment --------------------------------------------------------------------
+  const MS_DIRECTIONS = [[3, "Two way"], [1, "A → B"], [2, "B → A"], [0, "Unknown"]];
+  const MS_ROUTING_ORDER = [1, 2, 7, 6, 3]; // Street → Primary → Minor → Major → Freeway
+  const msSpeedUnit = () => msSpeedChoice || (wme.imperial ? "mph" : "km/h");
+  const msSpeed = (kmh) => (kmh == null ? null : msSpeedUnit() === "mph" ? Math.round(kmh / 1.609344) : kmh);
+  const msSegAddress = (part) => (raw, cx) => msAddress(cx, raw.primaryStreetID)[part];
+  const msFlag = (attr, bit) => (raw) => !!(raw[attr] & bit);
+  const msSegLink = (ids, box) => permalinkAt(`${msLinkBase()}${msLinkBase().includes("?") ? "&" : "?"}segments=${ids.join(",")}`, box && centroidOfBbox(box), zoomForBbox(box && padBbox(box, 0.15)));
+
+  msDefineType("segment", {
+    label: "Segment", plural: "Segments", color: "#546e7a", starter: "roadType",
+    id: (raw) => raw.id,
+    geometry: (raw) => raw.geometry,
+    link: (raw, box) => msSegLink([raw.id], box),
+    passes: (prof) => [msRoadPass(prof, "segments", (reply) => (reply.segments && reply.segments.objects) || [])],
+    fields: [
+      { key: "roadType", label: "Road Type", type: "enum", group: "General", basic: true, options: () => ALL_ROAD_TYPES.map((id) => [id, roadTypeName(id)]), get: (raw) => raw.roadType },
+      { key: "street", label: "Street Name", hint: "Street name", type: "text", group: "Address", basic: true, get: msSegAddress("street") },
+      { key: "city", label: "City Name", hint: "City name", type: "text", group: "Address", basic: true, get: msSegAddress("city") },
+      { key: "state", label: "State", hint: "State name", type: "text", group: "Address", basic: true, get: msSegAddress("state") },
+      { key: "country", label: "Country", hint: "Country name", type: "text", group: "Address", get: msSegAddress("country") },
+      { key: "altNames", label: "Alternate Street Names", hint: "Street name", type: "texts", group: "Address",
+        get: (raw, cx) => (raw.streetIDs || []).map((id) => { const a = msAddress(cx, id); return [a.street, a.city].filter(Boolean).join(", "); }).filter(Boolean) },
+      { key: "direction", label: "Direction", type: "enum", group: "General", basic: true, options: MS_DIRECTIONS, get: (raw) => (raw.fwdDirection ? 1 : 0) + (raw.revDirection ? 2 : 0) },
+      // Per-direction values: one filter block with a direction, two CSV columns.
+      msWaysField("speed", "Speed Limit", "General", "speedFwd", "speedRev", { unit: msSpeedUnit, hint: "Speed" }),
+      { key: "speedFwd", label: "Speed Limit A → B", type: "number", outputOnly: true, movedTo: ["speed", "fwd"], speed: true, basic: true, unit: msSpeedUnit, get: (raw) => msSpeed(raw.fwdMaxSpeed) },
+      { key: "speedRev", label: "Speed Limit B → A", type: "number", outputOnly: true, movedTo: ["speed", "rev"], speed: true, basic: true, unit: msSpeedUnit, get: (raw) => msSpeed(raw.revMaxSpeed) },
+      { key: "lock", label: "Lock Level", hint: "1–6", type: "number", group: "General", basic: true, get: (raw) => msLock(raw.lockRank) },
+      { key: "level", label: "Elevation", hint: "Level", type: "number", group: "General", basic: true, get: (raw) => raw.level },
+      { key: "length", label: "Length", hint: "Length", type: "number", group: "General", basic: true, unit: "m", get: (raw) => raw.length },
+      { key: "routing", label: "Routing Road Type", type: "enum", group: "General", options: [["current", "Unchanged"], ["prev", "One type lower"], ["next", "One type higher"]],
+        get: (raw) => {
+          const a = MS_ROUTING_ORDER.indexOf(raw.roadType), b = MS_ROUTING_ORDER.indexOf(raw.routingRoadType);
+          return raw.routingRoadType == null || a < 0 || b < 0 || a === b ? "current" : b < a ? "prev" : "next";
+        } },
+      { key: "toll", label: "Toll Road", type: "bool", group: "Attributes", get: (raw) => !!(raw.fwdToll || raw.revToll) },
+      { key: "unpaved", label: "Unpaved", type: "bool", group: "Attributes", get: msFlag("flags", 16) },
+      { key: "tunnel", label: "Tunnel", type: "bool", group: "Attributes", get: msFlag("flags", 1) },
+      { key: "headlights", label: "Headlights Required", type: "bool", group: "Attributes", get: msFlag("flags", 32) },
+      { key: "beacons", label: "Has Beacons", type: "bool", group: "Attributes", get: msFlag("flags", 64) },
+      { key: "nearbyHOV", label: "Adjacent to HOV/Bus Lane", type: "bool", group: "Attributes", get: msFlag("flags", 128) },
+      { key: "speedCamera", label: "Average Speed Camera", type: "bool", group: "Attributes", get: (raw) => !!((raw.fwdFlags | raw.revFlags) & 1) },
+      { key: "roundabout", label: "Roundabout", type: "bool", group: "Attributes", get: (raw) => raw.junctionID != null },
+      { key: "restrictions", label: "Number of Restrictions", hint: "Count", type: "number", group: "Attributes", get: (raw) => (raw.restrictions || []).length },
+      { key: "closures", label: "Has Road Closures", type: "bool", group: "Attributes", get: (raw) => !!raw.hasClosures },
+      { key: "houseNumbers", label: "Has House Numbers", type: "bool", group: "Attributes", get: (raw) => !!raw.hasHNs },
+      msWaysField("laneCount", "Number of Lanes", "Lanes", "lanesFwd", "lanesRev", { blankZero: true, hint: "Count" }),
+      { key: "lanesFwd", label: "Number of Lanes A → B", type: "number", outputOnly: true, movedTo: ["laneCount", "fwd"], get: (raw) => raw.fwdLaneCount || 0 },
+      { key: "lanesRev", label: "Number of Lanes B → A", type: "number", outputOnly: true, movedTo: ["laneCount", "rev"], get: (raw) => raw.revLaneCount || 0 },
+      MS_LANES_FIELD,
+      msWaysField("laneWidth", "Lane Width", "Lanes", "laneWidthFwd", "laneWidthRev", { unit: "m", hint: "Width" }),
+      { key: "laneWidthFwd", label: "Lane Width A → B", type: "number", outputOnly: true, movedTo: ["laneWidth", "fwd"], unit: "m", get: (raw) => (raw.fromLanesInfo && raw.fromLanesInfo.laneWidth != null ? raw.fromLanesInfo.laneWidth / 100 : null) },
+      { key: "laneWidthRev", label: "Lane Width B → A", type: "number", outputOnly: true, movedTo: ["laneWidth", "rev"], unit: "m", get: (raw) => (raw.toLanesInfo && raw.toLanesInfo.laneWidth != null ? raw.toLanesInfo.laneWidth / 100 : null) },
+      ...msAuditFields(),
+    ],
+  });
+
+  // --- Closure --------------------------------------------------------------------
+  // Road (segment) closures and turn closures, one row per closed direction or
+  // turn. Their own replies name no roads; Street, City and Road type take a
+  // second round of small road requests around the closures.
+  const MS_CLOSURE_STATUSES = [
+    ["ACTIVE", "Active"], ["NOT_STARTED", "Not started"], ["FINISHED", "Ended"], ["FINISHED_EARLY_DUE_TO_DELETION", "Ended early"],
+    ["FINISHED_EARLY_DUE_TO_OVERLAPPING_CLOSURES", "Inactive duplicate"], ["SUSPENDED", "Suspended"], ["UNVERIFIED", "Unverified"], ["FAILED", "Failed"], ["UNKNOWN", "Unknown"],
+  ];
+  const msIsTurnClosure = (raw) => raw.closureType === "TURN";
+  const msClosureSegment = (raw) => (msIsTurnClosure(raw) ? raw.fromSegID : raw.segID);
+  const msClosureRoad = (part) => (raw, cx) => {
+    const road = cx.extras && (cx.extras.get(msClosureSegment(raw)) || (msIsTurnClosure(raw) ? cx.extras.get(raw.toSegID) : null));
+    return road ? road[part] : null;
+  };
+  const msFirstPoint = (geometry) => {
+    let c = geometry && geometry.coordinates;
+    while (Array.isArray(c) && Array.isArray(c[0])) c = c[0];
+    return Array.isArray(c) && c.length >= 2 ? c : null;
+  };
+
+  msDefineType("closure", {
+    label: "Closure", plural: "Closures", color: "#d64545", starter: "kind",
+    note: "Detailed adds Street Name, City Name and Road Type.",
+    id: (raw) => raw.id,
+    geometry: (raw) => raw.geometry,
+    link: (raw, box) => msSegLink(msIsTurnClosure(raw) ? [raw.fromSegID, raw.toSegID] : [raw.segID], box),
+    // Only the lists a held closure's fields read are kept, not the whole reply.
+    keep: (cx) => ({ users: cx.users, events: cx.events }),
+    passes(prof, job) {
+      const polygon = prof.region.coordinates, mask = loadMask(prof.region);
+      // A top-level "Type: Segment" or "Type: Turn" block skips the other list.
+      const kindNode = job.flow.filters.find((n) => n.field === "kind");
+      const kind = kindNode ? kindNode.value : "both";
+      return [{
+        label: "closures", tiles: closureTiles(polygon, mask),
+        fetch: (api, tile) => api.features(tile.box, { roadClosures: true }),
+        // An over-large box comes back with every list empty and no userAreas key.
+        refused: (reply, tile) => !("userAreas" in reply) && boxSpan(tile.box) > CLOSURE_MIN_TILE_DEG,
+        items: (reply) => [
+          ...(kind === "turn" ? [] : (reply.roadClosures && reply.roadClosures.objects) || []),
+          ...(kind === "segment" ? [] : (reply.turnClosures && reply.turnClosures.objects) || []),
+        ],
+        context: (reply) => ({
+          events: new Map(((reply.majorTrafficEvents && reply.majorTrafficEvents.objects) || []).map((e) => {
+            const names = e.names || [];
+            const name = names.find((n) => n.locale === "en") || names[0];
+            return [e.id, (name && name.value) || ""];
+          })),
+        }),
+      }];
+    },
+    // The roads under the held closures: segment id -> { roadType, street, city, state }.
+    async enrich(held, api) {
+      const step = MS_CLOSURE_ROAD_DEG, boxes = new Map();
+      for (const { raw } of held) {
+        const pt = msFirstPoint(raw.geometry);
+        if (!pt) continue;
+        const col = Math.floor(pt[0] / step), row = Math.floor(pt[1] / step);
+        boxes.set(col + ":" + row, [col * step, row * step, (col + 1) * step, (row + 1) * step]);
+      }
+      const roads = new Map();
+      const pass = {
+        label: "closure roads", tiles: [...boxes.values()].map((box) => ({ box, inside: true })),
+        fetch: (a, tile) => a.features(tile.box, { roadTypes: ALL_ROAD_TYPES }),
+      };
+      const recorder = {
+        collect(reply) {
+          const places = msPlaces(reply);
+          for (const s of (reply.segments && reply.segments.objects) || []) roads.set(s.id, { roadType: s.roadType, ...msAddress(places, s.primaryStreetID) });
+        },
+      };
+      await runPass(pass, [recorder], api, scrapeState);
+      return roads;
+    },
+    fields: [
+      { key: "kind", label: "Closure Type", type: "choice", group: "General", basic: true, once: true,
+        options: [["both", "Segment & Turn"], ["segment", "Segment"], ["turn", "Turn"]],
+        get: (raw) => (msIsTurnClosure(raw) ? "turn" : "segment"), test: (v, want) => want === "both" || v === want },
+      { key: "status", label: "Closure Status", type: "enum", group: "General", basic: true, options: MS_CLOSURE_STATUSES, get: (raw) => raw.closureStatus || "UNKNOWN" },
+      { key: "reason", label: "Description", hint: "Description text", type: "text", group: "General", basic: true, get: (raw) => raw.reason || "" },
+      { key: "direction", label: "Closed Direction", type: "enum", group: "General", basic: true, options: [[1, "A → B"], [2, "B → A"]], get: (raw) => (msIsTurnClosure(raw) ? null : raw.forward ? 1 : 2) },
+      { key: "startDate", label: "Start Time", type: "date", group: "General", basic: true, get: (raw) => toEpochMs(raw.startDate) },
+      { key: "endDate", label: "End Time", type: "date", group: "General", basic: true, get: (raw) => toEpochMs(raw.endDate) },
+      { key: "event", label: "Event Name", hint: "Event name", type: "text", group: "General", basic: true, get: (raw, cx) => (raw.eventId && cx.events.get(raw.eventId)) || "" },
+      { key: "permanent", label: "Turn Off Traffic Detection", type: "bool", group: "General", get: (raw) => !!raw.permanent },
+      { key: "provider", label: "Provider Name", hint: "Provider name", type: "text", group: "General", basic: true, get: (raw) => raw.provider || "" },
+      { key: "segment", label: "Segment ID", hint: "ID", type: "number", group: "General", basic: true, get: (raw) => msClosureSegment(raw) || null },
+      { key: "toSegment", label: "Turn To Segment ID", hint: "ID", type: "number", group: "General", get: (raw) => (msIsTurnClosure(raw) ? raw.toSegID : null) },
+      { key: "street", label: "Street Name", hint: "Street name", type: "text", group: "Road", extra: true, basic: true, get: msClosureRoad("street") },
+      { key: "city", label: "City Name", hint: "City name", type: "text", group: "Road", extra: true, basic: true, get: msClosureRoad("city") },
+      { key: "state", label: "State", hint: "State name", type: "text", group: "Road", extra: true, basic: true, get: msClosureRoad("state") },
+      { key: "roadType", label: "Road Type", type: "enum", group: "Road", extra: true, basic: true, options: () => ALL_ROAD_TYPES.map((id) => [id, roadTypeName(id)]), get: msClosureRoad("roadType") },
+      ...msAuditFields(["createdBy", "createdOn"]),
+    ],
+  });
+
+  // --- Place ----------------------------------------------------------------------
+  const msPlaceAddress = (part) => (raw, cx) => msAddress(cx, raw.streetID)[part];
+  const MS_DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  function msOpeningHours(hours) {
+    return (hours || []).map((h) => {
+      const days = (h.days || []).map((d) => MS_DAY_NAMES[d] || d).join(",");
+      const allDay = h.fromHour === "00:00" && h.toHour === "00:00";
+      return `${days} ${allDay ? "All day" : `${h.fromHour}-${h.toHour}`}`;
+    }).join("; ");
+  }
+
+  msDefineType("place", {
+    label: "Place", plural: "Places", color: "#8e44ad", starter: "name",
+    id: (raw) => raw.id,
+    geometry: (raw) => raw.geometry,
+    link: (raw, box) => msLink("venue", raw.id, box),
+    passes: (prof) => [{
+      label: "places", tiles: regionTiles(prof.region.coordinates, ROAD_TILE_DEG),
+      // Full detail; the four flags are regular places, residential, parking lots, natural features.
+      fetch: (api, tile) => api.features(tile.box, { venueLevel: 4, venueFilter: "1,1,1,1" }),
+      items: (reply) => (reply.venues && reply.venues.objects) || [],
+      context: msPlaces,
+    }],
+    fields: [
+      { key: "name", label: "Place Name", hint: "Place name", type: "text", group: "General", basic: true, get: (raw) => raw.name || "" },
+      { key: "aliases", label: "Alternate Names", hint: "Place name", type: "texts", group: "General", get: (raw) => raw.aliases || [] },
+      { key: "categories", label: "Categories", type: "set", group: "General", basic: true, options: () => msI18nOptions("venues.categories"), get: (raw) => raw.categories || [] },
+      { key: "kind", label: "Geometry Type", type: "enum", group: "General", basic: true, options: [["point", "Point"], ["area", "Area"]], get: (raw) => (raw.geometry && raw.geometry.type === "Point" ? "point" : "area") },
+      { key: "residential", label: "Residential", type: "bool", group: "General", get: (raw) => !!raw.residential },
+      { key: "lock", label: "Lock Level", hint: "1–6", type: "number", group: "General", basic: true, get: (raw) => msLock(raw.lockRank) },
+      { key: "houseNumber", label: "House Number", hint: "House number", type: "text", group: "Address", basic: true, get: (raw) => raw.houseNumber || "" },
+      { key: "street", label: "Street Name", hint: "Street name", type: "text", group: "Address", basic: true, get: msPlaceAddress("street") },
+      { key: "city", label: "City Name", hint: "City name", type: "text", group: "Address", basic: true, get: msPlaceAddress("city") },
+      { key: "state", label: "State", hint: "State name", type: "text", group: "Address", basic: true, get: msPlaceAddress("state") },
+      { key: "country", label: "Country", hint: "Country name", type: "text", group: "Address", get: msPlaceAddress("country") },
+      { key: "brand", label: "Brand", hint: "Brand name", type: "text", group: "Details", get: (raw) => raw.brand || "" },
+      { key: "description", label: "Description", hint: "Description text", type: "text", group: "Details", get: (raw) => raw.description || "" },
+      { key: "phone", label: "Phone Number", hint: "Phone number", type: "text", group: "Details", basic: true, get: (raw) => raw.phone || "" },
+      { key: "url", label: "Website", hint: "Web address", type: "text", group: "Details", basic: true, get: (raw) => raw.url || "" },
+      { key: "services", label: "Services", type: "set", group: "Details", options: () => msI18nOptions("venues.services"), get: (raw) => raw.services || [] },
+      { key: "openingHours", label: "Opening Hours", hint: "Day or time", type: "text", group: "Details", get: (raw) => msOpeningHours(raw.openingHours) },
+      { key: "externalProviders", label: "External Provider IDs", hint: "Provider ID", type: "texts", group: "Details", get: (raw) => raw.externalProviderIDs || [] },
+      { key: "entryPoints", label: "Number of Entry Points", hint: "Count", type: "number", group: "Details", get: (raw) => (raw.entryExitPoints || []).length },
+      { key: "photos", label: "Number of Photos", hint: "Count", type: "number", group: "Details", get: (raw) => (raw.images || []).length },
+      { key: "updateRequests", label: "Number of Place Update Requests", hint: "Count", type: "number", group: "Details", get: (raw) => (raw.venueUpdateRequests || []).length },
+      { key: "approved", label: "Approved", type: "bool", group: "Details", get: (raw) => raw.approved !== false },
+      { key: "adLocked", label: "Ad-Locked", type: "bool", group: "Details", get: (raw) => !!raw.adLocked },
+      ...msAuditFields(),
+    ],
+  });
+
+  // --- Hazard ---------------------------------------------------------------------
+  // WME's own label table for hazard types is out of step with the ids for
+  // some newer types, so the names are kept here.
+  const MS_HAZARD_TYPES = [
+    [1, "Speed bump"], [2, "Severe speed bump"], [3, "Tollbooth"], [4, "Sharp curve"], [5, "Complex intersection"], [7, "Multiple lanes merging"],
+    [9, "School zone"], [10, "Camera"], [11, "Railroad crossing"], [12, "Traffic light"], [13, "Sign"], [14, "Lane end (abrupt)"],
+    [15, "Raised crosswalk"], [16, "Pedestrian crossing"], [17, "Shoulder end (abrupt)"], [18, "Narrow bridge"], [19, "Flood-prone point"],
+    [20, "Flood-prone road"], [21, "Slippery road"], [22, "Metal expansion joint"], [23, "Road drain"], [24, "Manhole cover"],
+    [25, "Dark road"], [26, "Steep road"], [27, "Strong winds"], [28, "Icy road"],
+  ];
+  const MS_HAZARD_SUBTYPES = [
+    ["SPEED", "Speed camera"], ["RED_LIGHT", "Red light camera"], ["DUMMY", "Dummy camera"], ["BUS_LANE", "Bus lane camera"], ["CARPOOL_LANE", "Carpool lane camera"],
+    ["HOV_LANE", "HOV lane camera"], ["DISTANCE", "Safe distance camera"], ["MOBILE_PHONE", "Mobile phone camera"], ["NOISE", "Noise camera"],
+    ["SEATBELT", "Seat belt camera"], ["STOP", "Stop sign camera"], ["STOP_SIGN", "Stop sign"], ["YIELD_SIGN", "Yield sign"], ["TRAFFIC_LIGHT", "Traffic light"],
+    ["FLOOD_PRONE_GENERAL", "General point"], ["FLOOD_PRONE_UNDERPASS", "Underpass"], ["FLOOD_PRONE_RIVER_CROSSING", "River crossing"],
+  ];
+  // The road a hazard sits on comes in the same reply (hazards are sent with their segments).
+  const msHazardAddress = (part) => (raw, cx) => {
+    if (!cx.segmentsById) cx.segmentsById = new Map(((cx.reply.segments && cx.reply.segments.objects) || []).map((s) => [s.id, s]));
+    const seg = cx.segmentsById.get(raw.segmentId);
+    return seg ? msAddress(cx, seg.primaryStreetID)[part] : "";
+  };
+
+  msDefineType("hazard", {
+    label: "Hazard", plural: "Hazards", color: "#e8590c", starter: "type",
+    id: (raw) => raw.id,
+    geometry: (raw) => raw.geometry,
+    link: (raw, box) => msLink("permanentHazards", raw.id, box),
+    // The context is shared by a reply's hazards, so the segment lookup is built once.
+    passes: (prof) => [msRoadPass(prof, "hazards", (reply) => (reply.permanentHazards && reply.permanentHazards.objects) || [])],
+    fields: [
+      { key: "type", label: "Hazard Type", type: "enum", group: "General", basic: true, options: MS_HAZARD_TYPES, get: (raw) => raw.type },
+      { key: "subTypes", label: "Hazard Subtypes", type: "set", group: "General", basic: true, options: MS_HAZARD_SUBTYPES, get: (raw) => raw.subTypes || [] },
+      { key: "direction", label: "Driving Direction", type: "enum", group: "General", basic: true, options: [["FWD", "A → B"], ["REV", "B → A"], ["BOTH", "Both"]], get: (raw) => raw.direction || null },
+      { key: "name", label: "Name of School", hint: "School name", type: "text", group: "General", get: (raw) => raw.name || "" },
+      { key: "speedLimit", label: "School Zone Speed Limit", hint: "Speed", type: "number", group: "General", speed: true, unit: msSpeedUnit, get: (raw) => msSpeed(raw.speedLimit) },
+      { key: "scheduled", label: "Has Schedule", type: "bool", group: "General", get: (raw) => raw.scheduleId != null },
+      { key: "segment", label: "Segment ID", hint: "ID", type: "number", group: "Road", basic: true, get: (raw) => raw.segmentId || null },
+      { key: "street", label: "Street Name", hint: "Street name", type: "text", group: "Road", basic: true, get: msHazardAddress("street") },
+      { key: "city", label: "City Name", hint: "City name", type: "text", group: "Road", basic: true, get: msHazardAddress("city") },
+      { key: "state", label: "State", hint: "State name", type: "text", group: "Road", get: msHazardAddress("state") },
+      ...msAuditFields(),
+    ],
+  });
+
+  // --- Map note -------------------------------------------------------------------
+  // WME's panels call map comments "Map notes"; the data still says mapComments.
+  msDefineType("mapNote", {
+    label: "Map Note", plural: "Map Notes", color: "#0891b2", starter: "subject",
+    id: (raw) => raw.id,
+    geometry: (raw) => raw.geometry,
+    link: (raw, box) => msLink("mapComments", raw.id, box),
+    passes: (prof) => [{
+      label: "map notes", tiles: regionTiles(prof.region.coordinates, MS_NOTE_TILE_DEG),
+      fetch: (api, tile) => api.features(tile.box, { mapComments: true }),
+      refused: (reply, tile) => !("userAreas" in reply) && boxSpan(tile.box) > CLOSURE_MIN_TILE_DEG,
+      items: (reply) => (reply.mapComments && reply.mapComments.objects) || [],
+    }],
+    fields: [
+      { key: "subject", label: "Title", hint: "Title text", type: "text", group: "General", basic: true, get: (raw) => raw.subject || "" },
+      { key: "body", label: "Note Text", hint: "Note text", type: "text", group: "General", basic: true, get: (raw) => raw.body || "" },
+      { key: "endDate", label: "Expiration Date", type: "date", group: "General", basic: true, get: (raw) => toEpochMs(raw.endDate) },
+      { key: "lock", label: "Lock Level", hint: "1–6", type: "number", group: "General", basic: true, get: (raw) => msLock(raw.lockRank) },
+      { key: "kind", label: "Geometry Type", type: "enum", group: "General", basic: true, options: [["point", "Point"], ["area", "Area"]], get: (raw) => (raw.geometry && raw.geometry.type === "Point" ? "point" : "area") },
+      { key: "commentCount", label: "Number of Comments", hint: "Count", type: "number", group: "General", basic: true, get: (raw) => (raw.conversation || []).length },
+      { key: "comments", label: "Comment Text", hint: "Comment text", type: "texts", group: "General", get: (raw) => (raw.conversation || []).map((c) => (c && c.text) || "").filter(Boolean) },
+      ...msAuditFields(["createdBy", "createdOn", "updatedBy", "updatedOn"]),
+    ],
+  });
+
+  // --- Junction box -----------------------------------------------------------------
+  msDefineType("junctionBox", {
+    label: "Junction Box", plural: "Junction Boxes", color: "#2f9e44", starter: "name",
+    id: (raw) => raw.id,
+    geometry: (raw) => raw.geometry,
+    link: (raw, box) => msLink("bigJunctions", raw.id, box),
+    passes: (prof) => [msRoadPass(prof, "junction boxes", (reply) => (reply.bigJunctions && reply.bigJunctions.objects) || [])],
+    fields: [
+      { key: "name", label: "Junction Box Name", hint: "Junction box name", type: "text", group: "General", basic: true, get: (raw) => raw.name || "" },
+      { key: "city", label: "City Name", hint: "City name", type: "text", group: "General", basic: true, get: (raw, cx) => msCityNames(cx, raw.cityID).city },
+      { key: "state", label: "State", hint: "State name", type: "text", group: "General", basic: true, get: (raw, cx) => msCityNames(cx, raw.cityID).state },
+      { key: "lock", label: "Lock Level", hint: "1–6", type: "number", group: "General", basic: true, get: (raw) => msLock(raw.rank) },
+      { key: "segments", label: "Number of Included Segments", hint: "Count", type: "number", group: "General", basic: true, get: (raw) => (raw.segIDs || []).length },
+      { key: "segmentIds", label: "Included Segment IDs", hint: "Segment ID", type: "texts", group: "General", get: (raw) => (raw.segIDs || []).map(String) },
+      ...msAuditFields(),
+    ],
+  });
+
+  // --- Issue ----------------------------------------------------------------------
+  // The Issue Tracker's items, through the same search of WME's the scans use:
+  // Update Requests, Map Problems, Map Suggestions (edits to objects and new
+  // roads) and Place Update Requests (one row per request on a place). Replies
+  // hold WME model objects, read by attribute. Each item is wrapped as
+  // { kind, id, m (its model), geometry } plus what its kind needs.
+  const MS_ISSUE_KINDS = [["ur", "Update Request"], ["mp", "Map Problem"], ["sug", "Map Suggestion"], ["pur", "Place Update Request"]];
+  const MS_ISSUE_STATUSES = [["open", "Open"], ["closed", "Closed"]];
+  const MS_ISSUE_CLOSED_SUGGESTIONS = ["ACCEPTED", "REJECTED", "REJECTION_ACCEPTED", "REJECTION_REJECTED"];
+  const MS_ISSUE_MIN_TILE_DEG = ISSUE_MIN_TILE_DEG / 8; // closed Map Problems pile up by the hundred per km in cities
+  const MS_COMMENT_BATCH = 100; // Update Requests per comments request (272 in one came back whole; about 2 KB each)
+
+  // What the top-level Type and Status blocks leave to search for, so a
+  // "Status is Open" scrape never asks for the closed items.
+  function msIssueWanted(filters) {
+    const left = (field, all) => {
+      let keep = all.map((o) => o[0]);
+      for (const n of filters) {
+        if (n.group || n.field !== field || !Array.isArray(n.value) || !n.value.length) continue;
+        const named = new Set(n.value.map(String));
+        keep = keep.filter((k) => named.has(k) === (n.op !== "none"));
+      }
+      return new Set(keep);
+    };
+    const kinds = left("kind", MS_ISSUE_KINDS);
+    // "Update Request Type is …" can only match Update Requests, and so on.
+    for (const n of filters) {
+      const only = !n.group && n.op === "any" && Array.isArray(n.value) && n.value.length ? MS_ISSUE_TYPE_FIELDS[n.field] : null;
+      if (only) for (const k of [...kinds]) if (k !== only) kinds.delete(k);
+    }
+    return { kinds, statuses: left("status", MS_ISSUE_STATUSES) };
+  }
+
+  function msIssueFilters(want) {
+    const open = want.statuses.has("open"), closed = want.statuses.has("closed");
+    const filters = {};
+    if (!open && !closed) return filters;
+    const isOpen = open && closed ? null : open;
+    if (want.kinds.has("ur")) filters.mapUpdateRequestsFilter = { isOpen, commentCountRanges: [] };
+    if (want.kinds.has("mp")) filters.mapProblemsFilter = isOpen == null ? {} : { isOpen };
+    if (want.kinds.has("sug")) filters.mapSuggestionsFilter = { status: isOpen == null ? [] : open ? ["OPEN"] : MS_ISSUE_CLOSED_SUGGESTIONS };
+    if (want.kinds.has("pur") && open) filters.venueUpdateRequestsFilter = ISSUE_PLACE_FILTER; // a request on a place is always pending
+    return filters;
+  }
+
+  function msIssueItems(reply, want) {
+    const out = [], list = (k) => (reply[k] && reply[k].objects) || [];
+    if (want.kinds.has("ur")) {
+      for (const m of list("mapUpdateRequests")) out.push({ kind: "ur", m, id: modelCall(m, "getID", modelAttr(m, "id")), geometry: modelAttr(m, "geoJSONGeometry") });
+    }
+    if (want.kinds.has("mp")) {
+      for (const m of list("mapProblems")) out.push({ kind: "mp", m, id: modelCall(m, "getID", modelAttr(m, "id")), geometry: modelAttr(m, "geoJSONGeometry") });
+    }
+    if (want.kinds.has("sug")) {
+      for (const m of list("editSuggestions")) {
+        const edit = normalizeEditSuggestion(m), b = normBbox(edit.bbox);
+        // An edit suggestion has no shape of its own: its box stands in.
+        const geometry = b && b.length >= 4 ? { type: "Polygon", coordinates: [[[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]], [b[0], b[1]]]] } : null;
+        out.push({ kind: "sug", m, edit, id: edit.id, geometry });
+      }
+      for (const m of list("segmentSuggestions")) out.push({ kind: "sug", road: true, m, id: String(modelCall(m, "getID", modelAttr(m, "id"))), geometry: modelAttr(m, "geoJSONGeometry") });
+    }
+    if (want.kinds.has("pur")) {
+      for (const venue of list("venues")) {
+        const geometry = modelAttr(venue, "geoJSONGeometry");
+        for (const m of modelCall(venue, "getUpdateRequests", modelAttr(venue, "venueUpdateRequests")) || []) {
+          const id = modelGet(m, "id");
+          if (id != null) out.push({ kind: "pur", m, venue, request: normalizePlaceRequest(m), id, geometry });
+        }
+      }
+    }
+    return out;
+  }
+
+  // A reply's users, streets and cities by id (they are models too).
+  function msIssueContext(reply) {
+    const names = new Map();
+    collectIssueUsers(reply, names);
+    const byId = (list) => new Map(((list && list.objects) || []).map((o) => [modelCall(o, "getID", modelAttr(o, "id")), o]));
+    return { names, issueStreets: byId(reply.streets), issueCities: byId(reply.cities) };
+  }
+
+  const msIssueGet = (raw, key) => (raw.kind === "pur" ? modelGet(raw.m, key) : modelAttr(raw.m, key));
+  const msIssueStatus = (raw) => (raw.kind === "sug" ? raw.edit ? raw.edit.status : modelAttr(raw.m, "status") : null);
+  function msIssueOpen(raw) {
+    if (raw.kind === "pur") return raw.request.isOpen;
+    if (raw.kind === "sug") return SUGGESTION_OPEN_STATUSES.has(msIssueStatus(raw));
+    return !!modelCall(raw.m, "getOpenState", modelAttr(raw.m, "open"));
+  }
+  // The types within each kind of issue, [[code, label]], named as WME names
+  // them: Update Requests and Map Problems from the tables behind their
+  // panels, Place Update Requests from the Issue Tracker's REQUEST TYPE list.
+  const MS_UR_TYPES = [
+    [6, "Wrong turn"], [7, "Wrong address"], [8, "Wrong route"], [9, "Missing roundabout"], [10, "General error"], [11, "Turn not allowed"],
+    [12, "Wrong junction"], [13, "Missing bridge overpass"], [14, "Improper / Poor navigation instructions"], [15, "Missing exit"], [16, "Missing road"],
+    [18, "Missing place"], [19, "Closed road"], [21, "Missing street name"], [22, "Wrong prefix or suffix"], [23, "Missing or invalid speed limit"],
+  ];
+  const MS_PUR_TYPES = [ // [updateType, WME's label key, label]
+    ["ADD_VENUE", "NEW_PLACE", "New Place"], ["UPDATE_VENUE", "DETAILS_UPDATE", "Detail update"], ["DELETE_VENUE", "DELETE_PLACE", "Delete Place"],
+    ["ADD_IMAGE", "NEW_PHOTO", "New photo"], ["UPDATE_IMAGE", "", "Photo update"], ["DELETE_IMAGE", "DELETE_PHOTO", "Delete photo"],
+    ["FLAG_VENUE", "FLAGGED_PLACE", "Flagged Place"], ["FLAG_IMAGE", "FLAGGED_PHOTO", "Flagged photo"],
+  ];
+  const MS_ISSUE_TYPE_LISTS = {
+    ur() {
+      const table = msI18n("update_requests.types");
+      const list = Object.entries(table && typeof table === "object" ? table : {}).filter(([, label]) => typeof label === "string").map(([id, label]) => [Number(id), label]);
+      return list.length ? list : MS_UR_TYPES;
+    },
+    mp() {
+      const table = msI18n("problems.types");
+      return Object.entries(table && typeof table === "object" ? table : {}).filter(([, t]) => t && typeof t.title === "string").map(([id, t]) => [Number(id), t.title]);
+    },
+    sug: () => [["edit", "Edit"], ["road", "New road"]],
+    pur() {
+      const names = msI18n("issue_tracker.filters.PLACE_UPDATE_REQUESTS.options") || {};
+      return MS_PUR_TYPES.map(([code, key, label]) => [code, typeof names[key] === "string" ? names[key] : label]);
+    },
+  };
+  const msIssueTypeMemo = new Map();
+  function msIssueTypes(kind) {
+    if (!msIssueTypeMemo.has(kind)) {
+      let list = [];
+      try { list = MS_ISSUE_TYPE_LISTS[kind]() || []; } catch (e) {}
+      msIssueTypeMemo.set(kind, list);
+    }
+    return msIssueTypeMemo.get(kind);
+  }
+  function msIssueSubtypeCode(raw) {
+    if (raw.kind === "ur") return modelAttr(raw.m, "type");
+    if (raw.kind === "mp") return modelAttr(raw.m, "subType");
+    if (raw.kind === "sug") return raw.road ? "road" : "edit";
+    const type = raw.request.updateType;
+    return type === "flag" ? (modelGet(raw.m, "subject") === "IMAGE" ? "FLAG_IMAGE" : "FLAG_VENUE") : type;
+  }
+  function msIssueSubtype(raw) {
+    const code = msIssueSubtypeCode(raw);
+    const hit = msIssueTypes(raw.kind).find((o) => String(o[0]) === String(code));
+    if (hit) return hit[1];
+    if (raw.kind === "ur") return modelAttr(raw.m, "typeText") || (code == null ? "" : String(code));
+    if (raw.kind === "mp") return modelAttr(raw.m, "problemType") || (code == null ? "" : String(code));
+    return code == null ? "" : String(code);
+  }
+  // A pick-list of one kind's types, over the Subtype column: issues of the
+  // other kinds have no value for it. Types WME gives the same name are one choice.
+  const MS_ISSUE_TYPE_FIELDS = { urType: "ur", mpType: "mp", sugType: "sug", purType: "pur" };
+  function msIssueTypeField(key, label) {
+    const kind = MS_ISSUE_TYPE_FIELDS[key];
+    const def = {
+      key, label, type: "enum", group: "Types", filterOnly: true, needs: ["kind", "subtype"],
+      options: () => msIssueTypes(kind).filter((o, i, all) => all.findIndex((x) => x[1] === o[1]) === i),
+      from(get) {
+        if (get("kind") !== kind) return null;
+        const name = get("subtype"), hit = msOptions(def).find((o) => o[1] === name);
+        return hit ? hit[0] : name;
+      },
+    };
+    return def;
+  }
+  function msIssueDescription(raw) {
+    if (raw.kind === "ur" || raw.kind === "mp") return modelAttr(raw.m, "description") || "";
+    if (raw.kind === "pur") return raw.request.comment || raw.request.flagType || raw.request.fields.join(", ");
+    if (raw.road) return "";
+    const edits = raw.edit.suggestions.flatMap((x) => x.edits).map((e) => [actionTypeName(e.actionType), String(e.objectType || "").toLowerCase()].filter(Boolean).join(" "));
+    return [...new Set(edits)].join(", ");
+  }
+  const msIssuePlaceStreet = (raw, cx) => (raw.kind === "pur" ? cx.issueStreets.get(modelAttr(raw.venue, "streetID")) : null);
+  function msIssueStreet(raw, cx) {
+    if (raw.kind === "mp") return modelAttr(raw.m, "street") || "";
+    if (raw.kind === "sug") return (raw.road && modelAttr(raw.m, "streetName")) || "";
+    const street = msIssuePlaceStreet(raw, cx);
+    return street && !modelAttr(street, "isEmpty") ? modelAttr(street, "name") || "" : "";
+  }
+  function msIssueCity(raw, cx) {
+    if (raw.kind !== "pur") return modelAttr(raw.m, "cityName") || "";
+    const street = msIssuePlaceStreet(raw, cx), city = street && cx.issueCities.get(modelAttr(street, "cityID"));
+    return city && !modelAttr(city, "isEmpty") ? modelAttr(city, "name") || "" : "";
+  }
+  function msIssueCreatedOn(raw) {
+    if (raw.kind === "ur") return toEpochMs(modelCall(raw.m, "getDriveDate", modelAttr(raw.m, "driveDate")));
+    if (raw.kind === "pur") return toEpochMs(raw.request.dateAdded);
+    return toEpochMs(raw.edit ? raw.edit.modificationData.createdOn : modelAttr(raw.m, "createdOn"));
+  }
+  function msIssueCreatedBy(raw, cx) {
+    const id = raw.kind === "pur" ? raw.request.createdBy : raw.edit ? raw.edit.modificationData.createdBy : null;
+    return id == null ? "" : issueUserName(cx.names, id) || String(id);
+  }
+  function msIssueSource(raw) {
+    if (raw.kind === "ur") return updateRequestSourceName(modelAttr(raw.m, "source")) || "";
+    if (raw.kind === "mp") return modelAttr(raw.m, "provider") || "";
+    if (raw.kind === "sug") return editSuggestionSourceName(modelAttr(raw.m, "source")) || "";
+    return "";
+  }
+  // An Update Request's comments, oldest first: [{ text, on, by }] (null for the other kinds).
+  const msIssueComments = (raw, cx) => (raw.kind === "ur" ? (cx.extras && cx.extras.get(String(raw.id))) || [] : null);
+  const msLastComment = (part) => (raw, cx) => {
+    const list = msIssueComments(raw, cx);
+    return list && list.length ? list[list.length - 1][part] : null;
+  };
+
+  // A model's own attributes for the Detailed "raw:" columns: models point at
+  // each other, so only plain values and what can be written as JSON are kept.
+  function msIssueRaw(raw) {
+    const out = {};
+    for (const [k, v] of Object.entries((raw.m && raw.m.attributes) || raw.m || {})) {
+      if (k === "geometry" || k === "geoJSONGeometry" || k === "bounds" || v == null || typeof v === "function") continue;
+      if (typeof v !== "object") { out[k] = v; continue; }
+      try { out[k] = JSON.parse(JSON.stringify(v)); } catch (e) {}
+    }
+    return out;
+  }
+
+  msDefineType("issue", {
+    label: "Issue", plural: "Issues", color: "#c2255c", starter: "status",
+    note: "Update Requests, Map Problems, Map Suggestions and Place Update Requests.",
+    // Comments take a request per `MS_COMMENT_BATCH` matching Update Requests: cheap enough for every scrape.
+    enrichAlways: true,
+    // Only the lists a held issue's fields read are kept, not the whole reply.
+    keep: (cx) => ({ names: cx.names, issueStreets: cx.issueStreets, issueCities: cx.issueCities }),
+    // The comments of the held Update Requests that have any: id -> [{ text, on, by }].
+    async enrich(held, api) {
+      const ids = [...new Set(held.filter((h) => h.raw.kind === "ur" && modelAttr(h.raw.m, "hasComments")).map((h) => h.raw.id))];
+      const comments = new Map(), batches = [];
+      for (let i = 0; i < ids.length; i += MS_COMMENT_BATCH) batches.push({ ids: ids.slice(i, i + MS_COMMENT_BATCH) });
+      if (!batches.length) return comments;
+      const recorder = {
+        collect(reply, batch, users) {
+          for (const session of (reply.updateRequestSessions && reply.updateRequestSessions.objects) || []) {
+            const list = (session.comments || []).map((c) => ({
+              text: c.text || "", on: toEpochMs(c.createdOn),
+              by: c.userID > 0 ? users.get(c.userID) || String(c.userID) : "Reporter", // the driver has no user id
+            }));
+            comments.set(String(session.id), list.sort((a, b) => (a.on || 0) - (b.on || 0)));
+          }
+        },
+      };
+      await runPass({ label: "comments", tiles: batches, fetch: (a, batch) => a.updateRequests(batch.ids) }, [recorder], api, scrapeState);
+      return comments;
+    },
+    id: (raw) => raw.id,
+    uid: (raw) => `${raw.kind}${raw.road ? "-road" : ""}:${raw.id}`,
+    geometry: (raw) => raw.geometry,
+    rawOf: msIssueRaw,
+    link(raw, box) {
+      if (raw.kind === "ur") return msLink("report", raw.id, box);
+      if (raw.kind === "mp") return msLink("mapProblem", raw.id, box);
+      if (raw.kind === "pur") return msLink("venue", modelCall(raw.venue, "getID", modelAttr(raw.venue, "id")), box);
+      return msLink(raw.road ? "segmentSuggestion" : "editSuggestion", raw.id, box);
+    },
+    passes(prof, job) {
+      const want = msIssueWanted(job.flow.filters);
+      const filters = msIssueFilters(want);
+      if (!Object.keys(filters).length) return [];
+      return [{
+        ...issuePass([], prof.region.coordinates, filters, () => !scrapeState.running, MS_ISSUE_MIN_TILE_DEG),
+        items: (reply) => msIssueItems(reply, want),
+        context: msIssueContext,
+      }];
+    },
+    fields: [
+      { key: "kind", label: "Issue Type", type: "enum", group: "General", basic: true, options: MS_ISSUE_KINDS, get: (raw) => raw.kind },
+      { key: "status", label: "Issue Status", type: "enum", group: "General", basic: true, options: MS_ISSUE_STATUSES,
+        fresh: () => ({ op: "any", value: ["open"] }), get: (raw) => (msIssueOpen(raw) ? "open" : "closed") },
+      msIssueTypeField("urType", "Update Request Type"),
+      msIssueTypeField("mpType", "Map Problem Type"),
+      msIssueTypeField("sugType", "Map Suggestion Type"),
+      msIssueTypeField("purType", "Place Update Request Type"),
+      { key: "subtype", label: "Subtype", type: "text", outputOnly: true, basic: true, get: msIssueSubtype },
+      { key: "description", label: "Description", hint: "Description text", type: "text", group: "General", basic: true, get: msIssueDescription },
+      { key: "place", label: "Place Name", hint: "Place name", type: "text", group: "Location", basic: true, get: (raw) => (raw.kind === "pur" ? modelCall(raw.venue, "getName", modelAttr(raw.venue, "name")) || "" : "") },
+      { key: "street", label: "Street Name", hint: "Street name", type: "text", group: "Location", basic: true, get: msIssueStreet },
+      { key: "city", label: "City Name", hint: "City name", type: "text", group: "Location", basic: true, get: msIssueCity },
+      { key: "createdOn", label: "Created On", type: "date", group: "History", basic: true, get: msIssueCreatedOn },
+      { key: "createdBy", label: "Created By", hint: "Username", type: "text", group: "History", basic: true, get: msIssueCreatedBy },
+      { key: "updatedOn", label: "Updated On", type: "date", group: "History", get: (raw) => (raw.kind === "pur" ? null : toEpochMs(modelAttr(raw.m, "updatedOn") || null)) },
+      { key: "closedOn", label: "Closed On", type: "date", group: "History", get: (raw) => (raw.kind === "pur" ? null : toEpochMs(modelAttr(raw.m, "resolvedOn") || null)) },
+      { key: "closedBy", label: "Closed By", hint: "Username", type: "text", group: "History",
+        get: (raw, cx) => { const id = raw.kind === "pur" ? null : modelAttr(raw.m, "resolvedBy"); return id == null || id < 0 ? "" : issueUserName(cx.names, id) || String(id); } },
+      { key: "resolution", label: "Resolution", type: "enum", group: "History", options: [[0, "Solved"], [1, "Not identified"]],
+        get: (raw) => { const r = raw.kind === "pur" || raw.kind === "sug" ? null : modelAttr(raw.m, "resolution"); return r == null ? null : r; } },
+      { key: "suggestionStatus", label: "Map Suggestion Status", type: "enum", group: "History",
+        options: [["OPEN", "Open"], ["ACCEPTED", "Accepted"], ["REJECTED", "Rejected"], ["REJECTION_ACCEPTED", "Rejection accepted"], ["REJECTION_REJECTED", "Rejection rejected"]], get: msIssueStatus },
+      { key: "source", label: "Source", hint: "Source name", type: "text", group: "General", get: msIssueSource },
+      { key: "hasComments", label: "Has Comments", type: "bool", group: "Comments", get: (raw) => (raw.kind === "ur" ? !!modelAttr(raw.m, "hasComments") : null) },
+      { key: "commentCount", label: "Number of Comments", hint: "Count", type: "number", group: "Comments", extra: true, basic: true, get: (raw, cx) => { const list = msIssueComments(raw, cx); return list ? list.length : null; } },
+      { key: "commentText", label: "Comment Text", hint: "Comment text", type: "texts", group: "Comments", extra: true, basic: true, get: (raw, cx) => (msIssueComments(raw, cx) || []).map((c) => c.text) },
+      { key: "lastCommentOn", label: "Last Comment On", type: "date", group: "Comments", extra: true, basic: true, get: msLastComment("on") },
+      { key: "lastCommentBy", label: "Last Comment By", hint: "Username or Reporter", type: "text", group: "Comments", extra: true, basic: true, get: msLastComment("by") },
+      { key: "lock", label: "Place Lock Level", hint: "1–6", type: "number", group: "Location", get: (raw) => (raw.kind === "pur" ? msLock(modelAttr(raw.venue, "lockRank")) : null) },
+    ],
+  });
+
+  // Popup styles. Everything is spelled out (fonts, margins, heights) because
+  // the popup sits on the page itself, under WME's own form styles.
+  const MS_STYLE = `
+    .was-ms-overlay { position: fixed; inset: 0; z-index: 100000; display: flex; align-items: center; justify-content: center;
+      background: rgba(15,23,32,.55); font: 13px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: #202324;
+      --was-text: #202324; --was-muted: #5c6670; --was-border: #d9dde1; --was-well: #dfe4e9; }
+    .was-ms-overlay *, .was-ms-overlay *::before, .was-ms-overlay *::after { box-sizing: border-box; }
+    .was-ms-modal { width: 94vw; height: 92vh; display: flex; flex-direction: column; overflow: hidden; outline: none;
+      background: #eef1f4; border-radius: 12px; box-shadow: 0 24px 70px rgba(0,0,0,.5); }
+    .was-ms-head { display: flex; align-items: center; padding: 10px 14px 10px 18px; background: #fff; border-bottom: 1px solid var(--was-border); }
+    .was-ms-head h2 { flex: 1; margin: 0; font-size: 17px; font-weight: 700; color: var(--was-text); }
+    .was-ms-close { width: 32px; height: 32px; padding: 0; border: none; border-radius: 6px; background: none; font-size: 22px; line-height: 1; color: var(--was-muted); cursor: pointer; }
+    .was-ms-close:hover { background: #eef1f4; color: var(--was-text); }
+    .was-ms-body { flex: 1; min-height: 0; display: flex; }
+    .was-ms-side { flex: none; width: 230px; padding: 14px; overflow: auto; background: #fff; border-right: 1px solid var(--was-border);
+      display: flex; flex-direction: column; gap: 8px; }
+    .was-ms-side h3, .was-ms-col h3 { margin: 0; font-size: 11px; font-weight: 700; line-height: 1.4; letter-spacing: .08em; text-transform: uppercase; color: var(--was-muted); }
+    .was-ms-side h3:not(:first-child) { margin-top: 14px; }
+    .was-ms-flow { flex: 1; min-width: 0; display: grid; gap: 12px; padding: 14px; overflow-x: auto;
+      grid-template-columns: minmax(170px, 1fr) minmax(170px, 1fr) minmax(320px, 2.4fr) minmax(170px, 1fr); }
+    .was-ms-col { min-height: 0; min-width: 0; display: flex; flex-direction: column; background: var(--was-well); border-radius: 10px; }
+    .was-ms-col h3 { padding: 12px 14px 4px; }
+    .was-ms-col-body { flex: 1; min-height: 0; overflow: auto; padding: 8px 14px 16px; display: flex; flex-direction: column; align-items: flex-start; gap: 9px; }
+    .was-ms-foot { display: flex; align-items: center; gap: 14px; padding: 10px 14px 10px 18px; background: #fff; border-top: 1px solid var(--was-border); }
+    .was-ms-note { flex: 1; min-width: 0; color: var(--was-muted); }
+    .was-ms-go { padding: 9px 38px; border: 1px solid #138a3f; border-radius: 8px; background: #16a34a; color: #fff; font: inherit; font-size: 15px; font-weight: 700; cursor: pointer; }
+    .was-ms-go:hover { background: #15923f; }
+    .was-ms-go:disabled { opacity: .45; cursor: not-allowed; }
+
+    /* Blocks. */
+    .was-ms-block { --c: #3b82f6; position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; max-width: 100%; margin: 0;
+      padding: 8px 10px; border: none; border-radius: 8px; background: var(--c); color: #fff; font: inherit; font-weight: 600; text-align: left;
+      box-shadow: inset 0 -2px 0 rgba(0,0,0,.22), 0 1px 2px rgba(0,0,0,.25); }
+    .was-ms-choice { width: 100%; padding: 10px 12px; cursor: pointer; }
+    .was-ms-choice:hover { filter: brightness(1.1); }
+    .was-ms-choice:disabled { opacity: .45; cursor: not-allowed; filter: none; }
+    .was-ms-word { white-space: nowrap; }
+    .was-ms-value { max-width: 100%; padding: 2px 9px; border-radius: 12px; background: rgba(255,255,255,.24); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .was-ms-block select, .was-ms-block input[type=text], .was-ms-block input[type=number], .was-ms-block input[type=date], .was-ms-pill, .was-ms-group-head select {
+      width: auto; height: 24px; min-height: 0; margin: 0; padding: 0 8px; border: none; border-radius: 12px; background: #fff; color: #202324;
+      font: inherit; font-weight: 500; line-height: 24px; box-shadow: none; outline: none; }
+    .was-ms-block select, .was-ms-group-head select { max-width: 100%; padding: 0 4px 0 8px; cursor: pointer; }
+    .was-ms-block input.was-ms-text { width: 150px; }
+    .was-ms-block input.was-ms-num { width: 76px; }
+    .was-ms-block input::placeholder { color: #8a949e; opacity: 1; }
+    .was-ms-pill { max-width: 230px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+    .was-ms-x { flex: none; width: 20px; height: 20px; margin-left: auto; padding: 0; border: none; border-radius: 50%; background: rgba(0,0,0,.2); color: #fff; font-size: 14px; line-height: 1; cursor: pointer; }
+    .was-ms-x:hover { background: rgba(0,0,0,.45); }
+    /* A block's remove button stays at its top right however the block wraps. */
+    .was-ms-closable { padding-right: 36px; }
+    .was-ms-closable > .was-ms-x { position: absolute; top: 10px; right: 8px; margin: 0; }
+    .was-ms-line { flex-basis: 100%; display: flex; align-items: center; gap: 6px; margin: 2px 0 0; font-weight: 500; cursor: pointer; }
+    .was-ms-line input { width: auto; margin: 0; }
+    .was-ms-off { opacity: .55; }
+    .was-ms-add { padding: 6px 12px; border: 1.5px dashed #9aa4ad; border-radius: 8px; background: transparent; color: #46505a; font: inherit; font-weight: 600; cursor: pointer; }
+    .was-ms-add:hover { border-color: #5c6670; background: rgba(255,255,255,.6); }
+    .was-ms-add:disabled { opacity: .45; cursor: not-allowed; }
+    .was-ms-hint { color: var(--was-muted); font-size: 12px; }
+
+    /* A group is a block that holds blocks. */
+    .was-ms-group { --c: #c77700; align-self: stretch; padding-bottom: 8px; border-radius: 8px; background: var(--c); box-shadow: inset 0 -2px 0 rgba(0,0,0,.22), 0 1px 2px rgba(0,0,0,.25); }
+    .was-ms-group-head { display: flex; align-items: center; gap: 6px; padding: 8px 10px; }
+    .was-ms-group-body { margin-left: 12px; padding: 9px 10px 12px; border-radius: 8px 0 0 8px; background: var(--was-well);
+      display: flex; flex-direction: column; align-items: flex-start; gap: 9px; }
+
+    /* Lanes: a count stepper and one lane sign per lane. */
+    .was-ms-stepper { display: inline-flex; align-items: center; height: 24px; border-radius: 12px; background: #fff; color: #202324; overflow: hidden; }
+    .was-ms-stepper button { width: 22px; height: 24px; padding: 0; border: none; background: none; color: #202324; font: inherit; font-weight: 700; cursor: pointer; }
+    .was-ms-stepper button:hover { background: #e3e8ed; }
+    .was-ms-stepper span { min-width: 18px; text-align: center; font-weight: 600; }
+    /* The signs themselves are the editor's own (.lane-arrow, from WME's stylesheet), on white as in its Lanes panel. */
+    .was-ms-lanes { display: inline-flex; gap: 3px; padding: 5px 6px 9px; border-radius: 8px; background: #fff; }
+    .was-ms-lane, .was-ms-arrow { padding: 0; border: none; border-radius: 3px; background: none; line-height: 0; cursor: pointer; }
+    .was-ms-lane:hover, .was-ms-arrow:hover { filter: brightness(1.08); }
+    .was-ms-lane .lane-arrow, .was-ms-arrow .lane-arrow { display: block; margin: 0; }
+    .was-ms-lane-any { font: 500 10px/38px system-ui, sans-serif; color: #fff; }
+
+    /* Dropdown panels: the add-filter menu, checklists, the arrow picker. */
+    .was-ms-pop { position: fixed; z-index: 1; max-width: 380px; padding: 8px; border: 1px solid var(--was-border); border-radius: 8px; background: #fff; box-shadow: 0 8px 28px rgba(0,0,0,.3); }
+    .was-ms-menu { display: flex; flex-direction: column; gap: 6px; min-width: 230px; }
+    .was-ms-menu.was-ms-arrows { display: flex; flex-direction: row; gap: 5px; min-width: 0; padding: 2px 2px 6px; }
+    .was-ms-menu input[type=text] { width: 100%; height: 28px; margin: 0; padding: 0 8px; border: 1px solid #c2c8ce; border-radius: 6px; background: #fff; color: #202324; font: inherit; box-shadow: none; }
+    .was-ms-menu-list, .was-ms-checks { max-height: 46vh; overflow: auto; display: flex; flex-direction: column; }
+    .was-ms-menu-group { padding: 6px 6px 2px; font-size: 10px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--was-muted); }
+    .was-ms-menu-item { padding: 5px 8px; border: none; border-radius: 5px; background: none; color: #202324; font: inherit; text-align: left; cursor: pointer; }
+    .was-ms-menu-item:hover { background: #eef1f4; }
+    .was-ms-menu-item:disabled { opacity: .4; cursor: default; background: none; }
+    .was-ms-menu-tools { display: flex; gap: 6px; }
+    .was-ms-menu-tools button { padding: 2px 10px; border: 1px solid #c2c8ce; border-radius: 12px; background: #fff; color: #202324; font: inherit; font-size: 12px; cursor: pointer; }
+    .was-ms-check { display: flex; align-items: center; gap: 7px; margin: 0; padding: 4px 6px; border-radius: 5px; color: #202324; font-weight: 400; cursor: pointer; }
+    .was-ms-check:hover { background: #eef1f4; }
+    .was-ms-check input { width: auto; margin: 0; }
+
+    /* Left panel. */
+    .was-ms-presets, .was-ms-detail { display: flex; flex-direction: column; gap: 4px; }
+    .was-ms-preset { display: flex; align-items: center; gap: 2px; padding-right: 3px; border: 1px solid var(--was-border); border-radius: 7px; background: #f5f7f9; }
+    .was-ms-preset:hover { border-color: #9aa4ad; }
+    .was-ms-preset-name { flex: 1; min-width: 0; padding: 7px 9px; border: none; background: none; color: #202324; font: inherit; font-weight: 600; text-align: left; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .was-ms-preset input { flex: 1; min-width: 0; height: 30px; margin: 0 -3px 0 0; padding: 0 8px; border: 1px solid #0b7fd4; border-radius: 6px; background: #fff; color: #202324; font: inherit; box-shadow: none; }
+    .was-ms-icon { flex: none; width: 24px; height: 24px; padding: 0; border: none; border-radius: 5px; background: none; color: var(--was-muted); font-size: 14px; line-height: 1; cursor: pointer; }
+    .was-ms-icon:hover { background: #e3e8ed; color: #202324; }
+    .was-ms-side .was-ms-add { width: 100%; }
+    .was-ms-radio { display: flex; align-items: flex-start; gap: 8px; margin: 0; padding: 7px 9px; border: 1px solid var(--was-border); border-radius: 7px; font-weight: 400; cursor: pointer; }
+    .was-ms-radio.on { border-color: #0b7fd4; background: #eef6fd; }
+    .was-ms-radio input { width: auto; margin: 3px 0 0; }
+    .was-ms-radio b, .was-ms-radio small { display: block; }
+    .was-ms-radio small { color: var(--was-muted); font-size: 11px; }
+    .was-ms-units { display: flex; border: 1px solid var(--was-border); border-radius: 7px; overflow: hidden; }
+    .was-ms-unit { flex: 1; padding: 6px 0; border: none; background: #f5f7f9; color: #202324; font: inherit; font-weight: 600; cursor: pointer; }
+    .was-ms-unit + .was-ms-unit { border-left: 1px solid var(--was-border); }
+    .was-ms-unit.on { background: #0b7fd4; color: #fff; }
+  `;
+
+  // ---------------------------------------------------------------------------
   // Bootstrap
   // ---------------------------------------------------------------------------
   let settings = defaultSettings();
@@ -4179,7 +6904,7 @@
     }
 
     // Inject styles + sidebar tab.
-    document.head.appendChild(el("style", { text: STYLE }));
+    document.head.appendChild(el("style", { text: STYLE + MS_STYLE }));
     try { mapViewportEl = await sdk.Map.getMapViewportElement(); } catch (e) {}
     sdk.Sidebar.registerScriptTab().then(({ tabLabel, tabPane: pane }) => {
       tabLabel.textContent = "Auto Scan";
