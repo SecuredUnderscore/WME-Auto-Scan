@@ -3,7 +3,7 @@
 // @namespace    https://github.com/SecuredUnderscore/WME-Auto-Scan
 // @version      0.8.0
 // @description  Scans a selected area in Waze Map Editor for road closures, user edits, update requests, place update requests, and map suggestions, and sends notifications to Discord or Pushover.
-// @author       SecuredUnderscore
+// @author       ThatVictoriaGuy (Discord: Secured_)
 // @match        https://www.waze.com/editor*
 // @match        https://www.waze.com/*/editor*
 // @match        https://beta.waze.com/editor*
