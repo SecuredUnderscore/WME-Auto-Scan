@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME Auto Scan
 // @namespace    https://github.com/SecuredUnderscore/WME-Auto-Scan
-// @version      0.8.0
+// @version      2026.12.25.01
 // @description  Scans a selected area in Waze Map Editor for road closures, user edits, update requests, place update requests, and map suggestions, and sends notifications to Discord or Pushover.
 // @author       ThatVictoriaGuy (Discord: Secured_)
 // @match        https://www.waze.com/editor*
@@ -37,7 +37,7 @@
   // ---------------------------------------------------------------------------
   const SCRIPT_ID = "wme-auto-scan";
   const SCRIPT_NAME = "WME Auto Scan";
-  const SCRIPT_VERSION = "0.8.0"; // keep in sync with @version above
+  const SCRIPT_VERSION = "2026.12.25.01"; // keep in sync with @version above
   const STORAGE_KEY = "wme-auto-scan:settings:v1";
 
   // --- Map API scanning ----------------------------------------------------
@@ -2965,108 +2965,208 @@
   // ---------------------------------------------------------------------------
   let tabPane = null;
 
-  const STYLE = `
-    /* Light theme to sit inside WME's white sidebar. */
-    .was-wrap, .was-area-tip {
-      --was-text: #202324; --was-muted: #5c6670; --was-border: #d9dde1;
-      --was-input-border: #c2c8ce; --was-surface: #ffffff; --was-subtle: #f5f7f9;
-      --was-hover: #eef1f4; --was-accent: #0b7fd4;
+  // ==UI KIT 1== Copied from WME-Script-Studio/templates/ui-kit.js. Edit it there, not here.
+  // `prefix` starts every class name, so scripts running side by side cannot restyle each other.
+  function createUiKit(prefix) {
+    const c = (name) => `${prefix}-${name}`;
+
+    const CSS = `
+      .${c("ui")} {
+        --text: var(--content_default, #202124); --muted: var(--content_p2, #55595e);
+        --border: var(--hairline, #d5d7db); --surface: var(--background_default, #ffffff);
+        --subtle: var(--background_variant, #f2f4f7); --hover: var(--surface_variant, #e8eaed);
+        --accent: var(--primary_variant, #0075e3); --go: var(--safe_variant, #118742);
+        --danger: var(--alarming_variant, #e42828); --on: var(--on_primary, #ffffff);
+        font-size: 12px; line-height: 1.4; color: var(--text);
+      }
+      .${c("tabpane")} { padding: 6px 4px 40px; }
+      .${c("ui")} h2 { font-family: inherit; letter-spacing: normal; font-size: 15px; font-weight: 700; line-height: 1.4; margin: 0 0 8px; padding: 0 !important; color: var(--text); }
+      .${c("ui")} h2 span { font-size: 13px; font-weight: 400; margin-left: 6px; color: var(--muted); }
+      .${c("ui")} h3 { font-family: inherit; font-size: 11px; font-weight: 700; line-height: 1.4; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 8px; padding: 0 !important; }
+
+      .${c("tabs")} { display: flex; gap: 4px; margin-bottom: 10px; border-bottom: 1px solid var(--border); }
+      .${c("tab")} { flex: 1; font: inherit; font-weight: 600; text-align: center; cursor: pointer; padding: 7px 4px; margin: 0 0 -1px;
+        color: var(--muted); background: none; border: 1px solid transparent; border-radius: 6px 6px 0 0; }
+      .${c("tab")}:hover { color: var(--text); }
+      .${c("tab")}[aria-selected="true"] { color: var(--text); background: var(--surface); border-color: var(--border); border-bottom-color: var(--surface); }
+
+      .${c("status")} { padding: 6px 8px; margin-bottom: 10px; border: 1px solid var(--border); border-radius: 5px; background: var(--subtle); overflow-wrap: anywhere; }
+      .${c("status")}.${c("error")} { color: var(--danger); }
+      .${c("section")} { padding: 10px; margin-bottom: 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); }
+      .${c("help")} { font-size: 11px; color: var(--muted); }
+
+      .${c("ui")} .${c("field")} { display: flex; flex-direction: column; margin: 0 0 8px; font: inherit; color: inherit; }
+      .${c("field")} > span:first-child { font-weight: 600; margin-bottom: 3px; }
+      .${c("field")} > input, .${c("field")} > select, .${c("field")} > textarea { width: 100%; height: auto; box-sizing: border-box; margin: 0; padding: 5px 7px;
+        font: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 4px; box-shadow: none; }
+      .${c("field")} > input:focus, .${c("field")} > select:focus, .${c("field")} > textarea:focus { outline: none; border-color: var(--accent); }
+      .${c("field")} > .${c("help")} { margin-top: 3px; }
+      .${c("ui")} .${c("check")} { display: flex; align-items: center; gap: 7px; margin: 0; padding: 5px 4px; font: inherit; color: inherit; cursor: pointer; }
+      .${c("check")} > input { width: auto; margin: 0; }
+
+      .${c("buttons")} { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+      .${c("button")} { margin: 0; padding: 6px 12px; font: inherit; font-weight: 600; cursor: pointer;
+        color: var(--on); background: var(--accent); border: 1px solid transparent; border-radius: 5px; }
+      .${c("button")}.${c("go")} { background: var(--go); }
+      .${c("button")}.${c("danger")} { background: var(--danger); }
+      .${c("button")}.${c("secondary")} { color: var(--text); background: var(--hover); border-color: var(--border); }
+      .${c("button")}:disabled { opacity: .45; cursor: not-allowed; }
+      .${c("button")}:focus-visible, .${c("tab")}:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+      .${c("popup")} { padding: 10px; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; box-shadow: 0 4px 16px rgba(0, 0, 0, .25); }
+    `;
+
+    // el("div", { class, text, onclick, any attribute }, [nodes or strings])
+    function el(tag, props = {}, children = []) {
+      const node = document.createElement(tag);
+      for (const [key, value] of Object.entries(props)) {
+        if (value == null || value === false) continue;
+        if (key === "text") node.textContent = value;
+        else if (key.startsWith("on") && typeof value === "function") node.addEventListener(key.slice(2), value);
+        else node.setAttribute(key, value === true ? "" : value);
+      }
+      node.append(...[].concat(children).filter((child) => child != null && child !== false));
+      return node;
     }
-    .was-wrap { font-size: 12px; line-height: 1.4; padding: 6px 4px 40px; color: var(--was-text); }
-    .was-wrap h2 { font-size: 15px; margin: 0 0 8px; color: var(--was-text); }
-    .was-wrap h2 .was-version { font-size: 13px; font-weight: normal; margin-left: 6px; color: var(--was-muted); }
 
-    .was-tabs { display: flex; gap: 4px; margin-bottom: 10px; border-bottom: 1px solid var(--was-border); }
-    .was-tab { flex: 1; text-align: center; cursor: pointer; padding: 7px 4px; font-weight: 600;
-      color: var(--was-muted); border: 1px solid transparent; border-bottom: none; border-radius: 6px 6px 0 0; }
-    .was-tab:hover { color: var(--was-text); }
-    .was-tab.active { color: var(--was-text); background: var(--was-surface);
-      border-color: var(--was-border); border-bottom: 1px solid var(--was-surface); margin-bottom: -1px; }
+    return {
+      c,
+      el,
 
-    .was-section { border: 1px solid var(--was-border); border-radius: 6px; padding: 10px; margin-bottom: 10px; background: var(--was-surface); }
-    .was-section h3 { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--was-muted); margin: 0 0 8px; }
+      // Call once at startup. `extra` is the script's own CSS.
+      addStyles(extra = "") {
+        const id = c("styles");
+        document.getElementById(id)?.remove();
+        document.head.append(el("style", { id, text: CSS + extra }));
+      },
+
+      // Outer wrapper for everything in the sidebar tab.
+      tabPane: (children) => el("div", { class: `${c("ui")} ${c("tabpane")}` }, children),
+
+      header: (name, version) => el("h2", {}, [name, el("span", { text: `v${version}` })]),
+
+      // items: [[id, label], ...]. onSelect gets the id of the tab that was clicked.
+      tabs(items, activeId, onSelect) {
+        const buttons = items.map(([id, label]) =>
+          el("button", {
+            type: "button", role: "tab", class: c("tab"), "aria-selected": String(id === activeId), text: label,
+            onclick: (e) => {
+              for (const b of buttons) b.setAttribute("aria-selected", String(b === e.currentTarget));
+              onSelect(id);
+            },
+          })
+        );
+        return el("div", { class: c("tabs"), role: "tablist" }, buttons);
+      },
+
+      status(text = "", isError = false) {
+        const node = el("div", { class: c("status"), role: "status" });
+        const set = (newText, error = false) => {
+          node.textContent = newText;
+          node.classList.toggle(c("error"), error);
+        };
+        set(text, isError);
+        return { node, set };
+      },
+
+      section: (title, children) => el("div", { class: c("section") }, [title && el("h3", { text: title }), ...[].concat(children)]),
+
+      help: (text) => el("div", { class: c("help"), text }),
+
+      // control: an input, select or textarea.
+      field: (label, control, help) =>
+        el("label", { class: c("field") }, [el("span", { text: label }), control, help && el("span", { class: c("help"), text: help })]),
+
+      check: (label, checked, onChange) =>
+        el("label", { class: c("check") }, [
+          el("input", { type: "checkbox", checked, onchange: (e) => onChange(e.target.checked) }),
+          el("span", { text: label }),
+        ]),
+
+      // kind: "primary", "secondary", "go" or "danger".
+      button: (text, kind, onClick, props = {}) =>
+        el("button", { type: "button", ...props, class: `${c("button")} ${c(kind)}`, text, onclick: onClick }),
+
+      buttons: (children) => el("div", { class: c("buttons") }, children),
+
+      // Look only. The script places it on screen and handles dragging.
+      popup: (children) => el("div", { class: `${c("ui")} ${c("popup")}` }, children),
+    };
+  }
+  // ==/UI KIT==
+
+  const kit = createUiKit("was");
+
+  const STYLE = `
     .was-row { display: flex; flex-direction: column; margin-bottom: 8px; }
-    .was-row label { font-weight: 600; margin-bottom: 3px; color: var(--was-text); }
-    .was-wrap input[type=text], .was-wrap input[type=password], .was-wrap input[type=number], .was-wrap select, .was-wrap textarea {
+    .was-row label { font-weight: 600; margin: 0 0 3px; color: var(--text); }
+    .was-tabpane input[type=text], .was-tabpane input[type=password], .was-tabpane input[type=number], .was-tabpane select, .was-tabpane textarea {
       width: 100%; box-sizing: border-box; padding: 5px 7px; border-radius: 4px;
-      border: 1px solid var(--was-input-border); background: var(--was-surface); color: var(--was-text); }
-    .was-wrap input:focus, .was-wrap select:focus { outline: none; border-color: var(--was-accent); }
-    .was-wrap input::placeholder { color: #9aa4ad; }
+      border: 1px solid var(--border); background: var(--surface); color: var(--text); }
+    .was-tabpane input:focus, .was-tabpane select:focus { outline: none; border-color: var(--accent); }
+    .was-tabpane input::placeholder { color: #9aa4ad; }
 
-    .was-btn { cursor: pointer; border: 1px solid transparent; background: var(--was-accent); color: #fff;
-      border-radius: 5px; padding: 6px 12px; font-weight: 600; }
-    .was-btn.go { background: #16a34a; border-color: #138a3f; }
-    .was-btn.secondary { background: var(--was-hover); border-color: var(--was-input-border); color: var(--was-text); }
-    .was-btn.secondary:hover { background: #e3e8ed; }
-    .was-btn.danger { background: #d64545; border-color: #bf3a3a; }
-    .was-btn:disabled { opacity: .45; cursor: not-allowed; }
-    .was-btns { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
-
-    .was-status { padding: 6px 8px; border-radius: 5px; background: var(--was-subtle); border: 1px solid var(--was-border);
-      margin-bottom: 10px; min-height: 16px; color: var(--was-text); }
-    .was-muted { color: var(--was-muted); font-size: 11px; }
     .was-pill { font-weight: 600; }
-    .was-pill.on { color: #15803d; }
+    .was-pill.on { color: var(--go); }
     .was-pill.off { color: #b45309; }
 
     /* Label / value summary (Scan area). */
     .was-kv { display: grid; grid-template-columns: max-content 1fr; gap: 8px 12px; align-items: start; margin-bottom: 10px; }
-    .was-kv .k { font-weight: 600; color: var(--was-muted); white-space: nowrap; }
-    .was-kv .v { min-width: 0; color: var(--was-text); overflow-wrap: anywhere; }
+    .was-kv .k { font-weight: 600; color: var(--muted); white-space: nowrap; }
+    .was-kv .v { min-width: 0; color: var(--text); overflow-wrap: anywhere; }
     .was-kv .v.big { font-size: 14px; font-weight: 700; }
     .was-kv .k { align-self: start; padding-top: 2px; }
     .was-size-list { display: flex; flex-direction: column; gap: 3px; }
     .was-size-item { display: flex; align-items: center; gap: 8px; }
-    .was-size-item .name { display: inline-block; min-width: 110px; padding: 2px 8px; border: 1px solid var(--was-border);
-      border-radius: 4px; background: var(--was-subtle); color: var(--was-text); text-align: center; }
-    .was-size-item .count { font-weight: 700; color: var(--was-text); }
-    .was-view-rows { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--was-border); }
+    .was-size-item .name { display: inline-block; min-width: 110px; padding: 2px 8px; border: 1px solid var(--border);
+      border-radius: 4px; background: var(--subtle); color: var(--text); text-align: center; }
+    .was-size-item .count { font-weight: 700; color: var(--text); }
+    .was-view-rows { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border); }
     .was-view-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-    .was-view-row .was-btn { padding: 3px 10px; }
+    .was-view-row .was-button { padding: 3px 10px; }
 
-    .was-chip { display: inline-flex; align-items: center; gap: 4px; background: var(--was-hover);
-      border: 1px solid var(--was-border); border-radius: 12px; padding: 2px 8px; margin: 2px; font-size: 11px; color: var(--was-text); }
-    .was-chip button { background: none; border: none; color: #c0392b; cursor: pointer; font-weight: 700; padding: 0; }
+    .was-chip { display: inline-flex; align-items: center; gap: 4px; background: var(--hover);
+      border: 1px solid var(--border); border-radius: 12px; padding: 2px 8px; margin: 2px; font-size: 11px; color: var(--text); }
+    .was-chip button { background: none; border: none; color: var(--danger); cursor: pointer; font-weight: 700; padding: 0; }
 
-    .was-check { display: flex; align-items: center; gap: 7px; padding: 5px 4px; cursor: pointer; }
     .was-check.disabled { opacity: .5; cursor: default; }
-    .was-check input { width: auto; }
+    .was-tabpane .was-check input { width: auto; }
 
     /* Webhook field that doubles as a disclosure: click the framed margin (or the
        chevron) to expand the per-detector overrides; the inner input stays editable. */
-    .was-hook { position: relative; border: 1px solid var(--was-input-border); border-radius: 6px;
-      background: var(--was-surface); padding: 6px 26px 6px 7px; cursor: pointer; }
-    .was-hook.open { border-color: var(--was-accent); }
+    .was-hook { position: relative; border: 1px solid var(--border); border-radius: 6px;
+      background: var(--surface); padding: 6px 26px 6px 7px; cursor: pointer; }
+    .was-hook.open { border-color: var(--accent); }
     .was-hook > input { border: none !important; background: transparent !important; padding: 2px 0 !important; cursor: text; }
-    .was-hook > .was-hook-title { padding: 2px 0; color: var(--was-text); user-select: none; }
+    .was-hook > .was-hook-title { padding: 2px 0; color: var(--text); user-select: none; }
     .was-region-item { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 5px 6px; border-radius: 5px; }
     .was-region-item + .was-region-item { margin-top: 2px; }
-    .was-region-item.selected { background: var(--was-hover); }
-    .was-region-name { flex: 1; min-width: 0; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--was-text); }
+    .was-region-item.selected { background: var(--hover); }
+    .was-region-name { flex: 1; min-width: 0; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
     .was-region-item.selected .was-region-name { font-weight: 700; }
-    .was-region-item .was-btn { padding: 3px 8px; }
+    .was-region-item .was-button { padding: 3px 8px; }
     .was-region-confirm { flex-basis: 100%; display: flex; justify-content: flex-end; }
     .was-hook .chev { position: absolute; right: 6px; top: 6px; display: flex; align-items: center; justify-content: center;
-      width: 18px; height: 18px; border-radius: 4px; background: var(--was-accent); color: #fff; font-size: 11px; line-height: 1;
+      width: 18px; height: 18px; border-radius: 4px; background: var(--accent); color: #fff; font-size: 11px; line-height: 1;
       pointer-events: none; transition: transform .15s; }
     .was-hook.open .chev { transform: rotate(180deg); }
-    .was-hook-panel { display: none; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--was-border); cursor: default; }
+    .was-hook-panel { display: none; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); cursor: default; }
     .was-hook.open .was-hook-panel { display: block; }
-    .was-override { border: 1px solid var(--was-border); border-radius: 5px; padding: 8px; margin-bottom: 6px; background: var(--was-subtle); }
-    .was-override .name { font-weight: 600; margin-bottom: 6px; color: var(--was-text); }
+    .was-override { border: 1px solid var(--border); border-radius: 5px; padding: 8px; margin-bottom: 6px; background: var(--subtle); }
+    .was-override .name { font-weight: 600; margin-bottom: 6px; color: var(--text); }
 
     .was-search-results { max-height: 140px; overflow: auto; margin-top: 6px; }
     .was-search-results div { padding: 5px 7px; border-radius: 4px; cursor: pointer; }
-    .was-search-results div:hover { background: var(--was-hover); }
+    .was-search-results div:hover { background: var(--hover); }
 
     /* Managed-area list; hovering an entry pops a map preview beside the sidebar. */
-    .was-area-list { max-height: 160px; overflow: auto; border: 1px solid var(--was-input-border); border-radius: 4px; background: var(--was-surface); }
+    .was-area-list { max-height: 160px; overflow: auto; border: 1px solid var(--border); border-radius: 4px; background: var(--surface); }
     .was-area-list div { padding: 5px 7px; cursor: pointer; }
-    .was-area-list div:hover, .was-area-list div:focus { background: var(--was-hover); outline: none; }
-    .was-area-list div.selected { font-weight: 700; color: var(--was-accent); }
+    .was-area-list div:hover, .was-area-list div:focus { background: var(--hover); outline: none; }
+    .was-area-list div.selected { font-weight: 700; color: var(--accent); }
     .was-area-list div.empty { cursor: default; }
-    .was-area-tip { position: fixed; z-index: 100000; pointer-events: none; padding: 6px; font-size: 12px; line-height: 1.4; color: var(--was-text);
-      background: var(--was-surface); border: 1px solid var(--was-border); border-radius: 6px; box-shadow: 0 4px 16px rgba(0,0,0,.25); }
+    .was-area-tip { position: fixed; z-index: 100000; pointer-events: none; padding: 6px;
+      background: var(--surface); border: 1px solid var(--border); border-radius: 6px; box-shadow: 0 4px 16px rgba(0,0,0,.25); }
     .was-area-tip .name { font-weight: 600; margin-bottom: 4px; }
     .was-minimap { position: relative; overflow: hidden; border-radius: 4px; background: #dde6ec; }
     .was-minimap img { position: absolute; width: 256px; height: 256px; }
@@ -3272,18 +3372,13 @@
     if (!tabPane) return;
     hideAreaTip();
     tabPane.innerHTML = "";
-    const wrap = el("div", { class: "was-wrap" });
-
-    wrap.appendChild(el("h2", { text: SCRIPT_NAME }, [el("span", { class: "was-version", text: `v${SCRIPT_VERSION}` })]));
-
-    // Tab bar.
-    const tabs = el("div", { class: "was-tabs" });
-    for (const [id, name] of [["run", "Run"], ["regions", "Regions"], ["settings", "Settings"], ["utilities", "Utilities"]]) {
-      const t = el("div", { class: "was-tab" + (activeTab === id ? " active" : ""), text: name });
-      t.addEventListener("click", () => { activeTab = id; refreshUI(); });
-      tabs.appendChild(t);
-    }
-    wrap.appendChild(tabs);
+    const wrap = kit.tabPane([
+      kit.header(SCRIPT_NAME, SCRIPT_VERSION),
+      kit.tabs([["run", "Run"], ["regions", "Regions"], ["settings", "Settings"], ["utilities", "Utilities"]], activeTab, (id) => {
+        activeTab = id;
+        refreshUI();
+      }),
+    ]);
 
     const status = el("div", { class: "was-status" });
     wrap.appendChild(status);
@@ -3320,18 +3415,18 @@
     const sec = el("div", { class: "was-section" });
 
     const runBtn = el("button", {
-      class: "was-btn go",
+      class: "was-button was-go",
       text: scanState.scheduled ? "Running" : "Run",
       onclick: startScanning,
     });
     if (scanState.scheduled || scanState.running || optimizeState.running) runBtn.disabled = true;
 
-    const stopBtn = el("button", { class: "was-btn danger", text: "Stop", onclick: stopScanning });
+    const stopBtn = el("button", { class: "was-button was-danger", text: "Stop", onclick: stopScanning });
     if (!scanState.scheduled && !scanState.running) stopBtn.disabled = true;
 
-    sec.appendChild(el("div", { class: "was-btns" }, [runBtn, stopBtn]));
+    sec.appendChild(el("div", { class: "was-buttons" }, [runBtn, stopBtn]));
     const block = startBlockReason();
-    if (block) sec.appendChild(el("div", { class: "was-muted", text: block, style: "margin-top:8px" }));
+    if (block) sec.appendChild(el("div", { class: "was-help", text: block, style: "margin-top:8px" }));
     return sec;
   }
 
@@ -3408,9 +3503,9 @@
         title: r.region ? `Scan area: ${r.region.label}` : "No scan area yet",
         onclick: () => selectRegion(r.id),
       }));
-      item.appendChild(el("button", { class: "was-btn secondary", text: "Duplicate", title: "Copy this region and all its settings", onclick: () => duplicateRegion(r) }));
+      item.appendChild(el("button", { class: "was-button was-secondary", text: "Duplicate", title: "Copy this region and all its settings", onclick: () => duplicateRegion(r) }));
       const del = el("button", {
-        class: "was-btn danger",
+        class: "was-button was-danger",
         text: "Delete",
         title: "Delete this region (asks you to confirm)",
         onclick: () => { regionDeleteArmed = regionDeleteArmed === r.id ? null : r.id; refreshUI(); },
@@ -3419,13 +3514,13 @@
       item.appendChild(del);
       if (regionDeleteArmed === r.id) {
         item.appendChild(el("div", { class: "was-region-confirm" }, [
-          el("button", { class: "was-btn danger", text: "Confirm", title: `Delete ${regionLabel(r)} and its settings`, onclick: () => deleteRegion(r.id) }),
+          el("button", { class: "was-button was-danger", text: "Confirm", title: `Delete ${regionLabel(r)} and its settings`, onclick: () => deleteRegion(r.id) }),
         ]));
       }
       panel.appendChild(item);
     }
-    panel.appendChild(el("div", { class: "was-btns", style: "margin-top:8px" }, [
-      el("button", { class: "was-btn go", text: "Add", title: "Add a new region with default settings", onclick: addRegion }),
+    panel.appendChild(el("div", { class: "was-buttons", style: "margin-top:8px" }, [
+      el("button", { class: "was-button was-go", text: "Add", title: "Add a new region with default settings", onclick: addRegion }),
     ]));
     box.appendChild(panel);
     box.addEventListener("click", () => {
@@ -3537,7 +3632,7 @@
           el("span", { class: "count", text: String(p.tiles.length) }),
         ]));
       }
-    } catch (e) { list.appendChild(el("div", { class: "was-muted", text: "Couldn't plan the scan: " + e.message })); }
+    } catch (e) { list.appendChild(el("div", { class: "was-help", text: "Couldn't plan the scan: " + e.message })); }
     return list;
   }
 
@@ -3550,7 +3645,7 @@
       ["region", "Area Outline", "Draw this area's outline on the map. Zooming clears it."],
       ["boxes", "Scanned Regions", "Draw the boxes one scan requests on the map. Zooming clears it."],
     ]) {
-      const btn = el("button", { class: "was-btn secondary", text: activePreview === kind ? "Hide" : "View", title: help, onclick: () => showPreview(activePreview === kind ? "" : kind) });
+      const btn = el("button", { class: "was-button was-secondary", text: activePreview === kind ? "Hide" : "View", title: help, onclick: () => showPreview(activePreview === kind ? "" : kind) });
       viewButtons[kind] = btn;
       wrap.appendChild(el("div", { class: "was-view-row" }, [el("span", { text: label }), btn]));
     }
@@ -3584,16 +3679,16 @@
     else if (regionMethod === "search") body.appendChild(buildPlaceSearch());
     else if (regionMethod === "wkt") body.appendChild(buildWktInput());
     else if (regionMethod === "draw") {
-      const drawBtn = el("button", { class: "was-btn secondary", title: "Draw a custom scan area directly on the map", text: regionDraft ? "Redraw area" : "Draw area on map", onclick: drawRegionDraft });
-      body.appendChild(el("div", { class: "was-btns", style: "margin-bottom:6px" }, [drawBtn]));
+      const drawBtn = el("button", { class: "was-button was-secondary", title: "Draw a custom scan area directly on the map", text: regionDraft ? "Redraw area" : "Draw area on map", onclick: drawRegionDraft });
+      body.appendChild(el("div", { class: "was-buttons", style: "margin-bottom:6px" }, [drawBtn]));
     }
 
     // Staged pick + Save (sits right below the pick methods).
     if (regionDraft) {
-      body.appendChild(el("div", { class: "was-muted", text: `Selected: ${regionDraft.label}`, style: "margin:2px 0 6px" }));
+      body.appendChild(el("div", { class: "was-help", text: `Selected: ${regionDraft.label}`, style: "margin:2px 0 6px" }));
     }
     const saveBtn = el("button", {
-      class: "was-btn go",
+      class: "was-button was-go",
       title: "Save the selected area as this region's scan area",
       text: "Save",
       onclick: () => {
@@ -3609,7 +3704,7 @@
       },
     });
     if (!regionDraft) saveBtn.disabled = true;
-    body.appendChild(el("div", { class: "was-btns" }, [saveBtn]));
+    body.appendChild(el("div", { class: "was-buttons" }, [saveBtn]));
     return box;
   }
 
@@ -3620,14 +3715,14 @@
   let managedPresetsCache = null;
   function buildManagedAreaPicker() {
     const wrap = el("div", { class: "was-row" });
-    wrap.appendChild(el("div", { class: "was-muted", text: "Hover an area to preview it on a map.", style: "margin-bottom:4px" }));
+    wrap.appendChild(el("div", { class: "was-help", text: "Hover an area to preview it on a map.", style: "margin-bottom:4px" }));
     const list = el("div", { class: "was-area-list", role: "listbox" });
     wrap.appendChild(list);
     list.addEventListener("scroll", hideAreaTip);
     const fill = (presets) => {
       list.innerHTML = "";
       if (!presets.length) {
-        list.appendChild(el("div", { class: "was-muted empty", text: "No managed areas found on your account." }));
+        list.appendChild(el("div", { class: "was-help empty", text: "No managed areas found on your account." }));
         return;
       }
       presets.forEach((p) => {
@@ -3652,7 +3747,7 @@
       setTimeout(() => presets.forEach((p) => areaPreviewFor(p)), 0);
     };
     if (managedPresetsCache) fill(managedPresetsCache);
-    else list.appendChild(el("div", { class: "was-muted empty", text: "Loading managed areas…" }));
+    else list.appendChild(el("div", { class: "was-help empty", text: "Loading managed areas…" }));
     managedAreaPresets().then((presets) => { managedPresetsCache = presets; fill(presets); });
     return wrap;
   }
@@ -3750,7 +3845,7 @@
     hideAreaTip();
     const map = areaPreviewFor(preset);
     if (!map) return;
-    areaTip = el("div", { class: "was-area-tip" }, [el("div", { class: "name", text: preset.label }), map]);
+    areaTip = el("div", { class: "was-ui was-area-tip" }, [el("div", { class: "name", text: preset.label }), map]);
     document.body.appendChild(areaTip);
     const r = row.getBoundingClientRect();
     const t = areaTip.getBoundingClientRect();
@@ -3771,14 +3866,14 @@
   const WKT_TOOL_URL = "https://map.wazedev.com/";
   function buildWktInput() {
     const wrap = el("div");
-    const openBtn = el("button", { class: "was-btn secondary", title: "Open map.wazedev.com to draw an area and copy it as WKT", text: "Open map.wazedev.com", onclick: () => window.open(WKT_TOOL_URL, "_blank", "noopener") });
-    wrap.appendChild(el("div", { class: "was-btns", style: "margin-bottom:6px" }, [openBtn]));
+    const openBtn = el("button", { class: "was-button was-secondary", title: "Open map.wazedev.com to draw an area and copy it as WKT", text: "Open map.wazedev.com", onclick: () => window.open(WKT_TOOL_URL, "_blank", "noopener") });
+    wrap.appendChild(el("div", { class: "was-buttons", style: "margin-bottom:6px" }, [openBtn]));
     const area = el("textarea", { rows: "4", placeholder: "POLYGON((lon lat, lon lat, …))", style: "font-family:monospace; font-size:11px; resize:vertical" });
     area.value = wktText;
     area.addEventListener("input", () => { wktText = area.value; });
     wrap.appendChild(el("div", { class: "was-row", style: "margin-bottom:6px" }, [area]));
     const useBtn = el("button", {
-      class: "was-btn secondary",
+      class: "was-button was-secondary",
       title: "Read the pasted WKT and select it as the new region",
       text: "Use WKT",
       onclick: () => {
@@ -3793,8 +3888,8 @@
         refreshUI();
       },
     });
-    wrap.appendChild(el("div", { class: "was-btns", style: "margin-bottom:6px" }, [useBtn]));
-    if (wktError) wrap.appendChild(el("div", { class: "was-muted", text: wktError, style: "margin:0 0 6px; color:#b91c1c" }));
+    wrap.appendChild(el("div", { class: "was-buttons", style: "margin-bottom:6px" }, [useBtn]));
+    if (wktError) wrap.appendChild(el("div", { class: "was-help", text: wktError, style: "margin:0 0 6px; color:var(--danger)" }));
     return wrap;
   }
 
@@ -3827,23 +3922,23 @@
   function buildPlaceSearch() {
     const wrap = el("div");
     const searchInput = el("input", { type: "text", placeholder: "Search for a place…" });
-    const searchBtn = el("button", { class: "was-btn secondary", title: "Search for a place to use as your scan region", text: "Search" });
+    const searchBtn = el("button", { class: "was-button was-secondary", title: "Search for a place to use as your scan region", text: "Search" });
     const results = el("div", { class: "was-search-results" });
     const doSearch = async () => {
       const q = searchInput.value.trim();
       if (!q) return;
       results.innerHTML = "";
-      results.appendChild(el("div", { class: "was-muted", text: "Searching…" }));
+      results.appendChild(el("div", { class: "was-help", text: "Searching…" }));
       try {
         const found = await searchNominatim(q);
         results.innerHTML = "";
-        if (!found.length) { results.appendChild(el("div", { class: "was-muted", text: "No matching areas found." })); return; }
+        if (!found.length) { results.appendChild(el("div", { class: "was-help", text: "No matching areas found." })); return; }
         for (const f of found) {
           results.appendChild(el("div", { text: f.label, onclick: () => { regionDraft = { label: f.label, coordinates: f.coordinates }; refreshUI(); } }));
         }
       } catch (e) {
         results.innerHTML = "";
-        results.appendChild(el("div", { class: "was-muted", text: "Search failed: " + e.message }));
+        results.appendChild(el("div", { class: "was-help", text: "Search failed: " + e.message }));
       }
     };
     searchBtn.addEventListener("click", doSearch);
@@ -3884,14 +3979,14 @@
       box.classList.toggle("open", optimizeOpen);
     });
 
-    panel.appendChild(el("div", { class: "was-muted", text: "Optimization makes the scanner skip areas that don't contain Segments or Places.", style: "margin-bottom:8px" }));
+    panel.appendChild(el("div", { class: "was-help", text: "Optimization makes the scanner skip areas that don't contain Segments or Places.", style: "margin-bottom:8px" }));
 
-    const btns = el("div", { class: "was-btns" });
+    const btns = el("div", { class: "was-buttons" });
     if (optimizeState.running) {
-      btns.appendChild(el("button", { class: "was-btn danger", text: "Stop", title: "Pause optimization. Progress is saved and can be resumed.", onclick: stopOptimize }));
+      btns.appendChild(el("button", { class: "was-button was-danger", text: "Stop", title: "Pause optimization. Progress is saved and can be resumed.", onclick: stopOptimize }));
     } else {
       const optBtn = el("button", {
-        class: "was-btn " + (optimized && !stale ? "secondary" : "go"),
+        class: "was-button " + (optimized && !stale ? "was-secondary" : "was-go"),
         text: optimized ? "Optimize again" : resuming ? "Resume" : "Optimize",
         title: OPTIMIZE_HELP,
         onclick: () => {
@@ -3902,7 +3997,7 @@
       if (busy) { optBtn.disabled = true; optBtn.title = (scrapeState.active ? "Wait for the map scrape to finish to optimize. " : "Stop scanning to optimize. ") + OPTIMIZE_HELP; }
       btns.appendChild(optBtn);
       if (mask) {
-        const clearBtn = el("button", { class: "was-btn secondary", text: "Clear", title: "Forget this area's optimization. Road closures and User edits go back to scanning the whole area.", onclick: () => { clearMask(region); refreshUI(); } });
+        const clearBtn = el("button", { class: "was-button was-secondary", text: "Clear", title: "Forget this area's optimization. Road closures and User edits go back to scanning the whole area.", onclick: () => { clearMask(region); refreshUI(); } });
         if (busy) clearBtn.disabled = true;
         btns.appendChild(clearBtn);
       }
@@ -3991,7 +4086,7 @@
 
     const panel = el("div", { class: "was-hook-panel" });
     panel.addEventListener("click", (e) => e.stopPropagation());
-    panel.appendChild(el("div", { class: "was-muted", text: "Per-scanner notification channels. Leave a field blank to use the region's setting.", style: "margin-bottom:6px" }));
+    panel.appendChild(el("div", { class: "was-help", text: "Per-scanner notification channels. Leave a field blank to use the region's setting.", style: "margin-bottom:6px" }));
     for (const key of Object.keys(DETECTOR_META)) {
       const d = prof.overrides[key];
       const block = el("div", { class: "was-override" });
@@ -4022,13 +4117,13 @@
     const row = selectRow("User filter", prof.userFilter, options, (v) => { prof.userFilter = v; saveSettings(); refreshUI(); });
     row.title = "Whitelist: events by the listed editors are ignored. Blacklist: only the listed editors' events are reported. Region lists belong to this region; Region + Global checks both lists. Update Requests and new-road suggestions carry no editor and always pass.";
     sec.appendChild(row);
-    sec.appendChild(el("div", { class: "was-muted", text: f.mode === "whitelist"
+    sec.appendChild(el("div", { class: "was-help", text: f.mode === "whitelist"
       ? "Events by the listed editors are ignored in this region."
       : "Only the listed editors' events are reported in this region." }));
 
     const globalTitle = f.mode === "whitelist" ? "Global Whitelist" : "Global Blacklist";
     const globalBtn = el("button", {
-      class: "was-btn secondary",
+      class: "was-button was-secondary",
       text: `Edit ${globalTitle}`,
       title: `Open the ${globalTitle} on the Settings tab`,
       onclick: () => { activeTab = "settings"; scrollTarget = f.mode === "whitelist" ? "was-global-whitelist" : "was-global-blacklist"; refreshUI(); },
@@ -4041,7 +4136,7 @@
         : `The only editors reported in ${regionLabel(prof)}${f.global ? ", together with the Global Blacklist" : ""}.`;
       frag.appendChild(buildUserListSection(title, prof, f.mode, hint, null, [globalBtn]));
     } else {
-      sec.appendChild(el("div", { class: "was-btns", style: "margin-top:8px" }, [globalBtn]));
+      sec.appendChild(el("div", { class: "was-buttons", style: "margin-top:8px" }, [globalBtn]));
       frag.appendChild(sec);
     }
     return frag;
@@ -4055,7 +4150,7 @@
     const sec = el("div", { class: "was-section" });
     if (id) sec.id = id;
     sec.appendChild(el("h3", { text: title }));
-    if (hint) sec.appendChild(el("div", { class: "was-muted", style: "margin-bottom:6px", text: hint }));
+    if (hint) sec.appendChild(el("div", { class: "was-help", style: "margin-bottom:6px", text: hint }));
     const list = () => owner[key] || (owner[key] = []);
     const has = (v) => list().some((n) => n.toLowerCase() === v.toLowerCase());
 
@@ -4078,7 +4173,7 @@
     fillDatalist(seenUsernames);
 
     const input = el("input", { type: "text", placeholder: "Add a username…", list: listId, title: "Click into the box to list the editors in the current map view" });
-    const addBtn = el("button", { class: "was-btn secondary", text: "Add" });
+    const addBtn = el("button", { class: "was-button was-secondary", text: "Add" });
     const found = el("div", { class: "was-search-results" });
     const add = (name) => {
       const v = (name != null ? name : input.value).trim();
@@ -4102,8 +4197,8 @@
         fillDatalist(names);
         found.innerHTML = "";
         const fresh = names.filter((n) => !has(n));
-        if (!fresh.length) { found.appendChild(el("div", { class: "was-muted", text: "No new editors in the current view." })); return; }
-        found.appendChild(el("div", { class: "was-muted", text: `${fresh.length} editor${fresh.length === 1 ? "" : "s"} in view — click to add.` }));
+        if (!fresh.length) { found.appendChild(el("div", { class: "was-help", text: "No new editors in the current view." })); return; }
+        found.appendChild(el("div", { class: "was-help", text: `${fresh.length} editor${fresh.length === 1 ? "" : "s"} in view — click to add.` }));
         for (const n of fresh) {
           const item = el("div", { text: n });
           item.addEventListener("click", () => { add(n); item.remove(); });
@@ -4119,7 +4214,7 @@
     renderChips();
     sec.appendChild(chips);
     sec.appendChild(found);
-    if (extras && extras.length) sec.appendChild(el("div", { class: "was-btns", style: "margin-top:8px" }, extras));
+    if (extras && extras.length) sec.appendChild(el("div", { class: "was-buttons", style: "margin-top:8px" }, extras));
     return sec;
   }
 
@@ -4136,9 +4231,9 @@
       try { applyLoadedSettings(JSON.parse(await f.text())); }
       catch (e) { setStatus("Couldn't load settings: " + e.message); }
     });
-    const saveBtn = el("button", { class: "was-btn secondary", text: "Save", title: "Download all settings as a JSON file", onclick: downloadSettings });
+    const saveBtn = el("button", { class: "was-button was-secondary", text: "Save", title: "Download all settings as a JSON file", onclick: downloadSettings });
     const loadBtn = el("button", {
-      class: "was-btn secondary",
+      class: "was-button was-secondary",
       text: "Load",
       title: "Replace all settings with a saved JSON file",
       onclick: () => {
@@ -4146,7 +4241,7 @@
         file.click();
       },
     });
-    sec.appendChild(el("div", { class: "was-btns" }, [saveBtn, loadBtn, file]));
+    sec.appendChild(el("div", { class: "was-buttons" }, [saveBtn, loadBtn, file]));
     return sec;
   }
 
@@ -5888,18 +5983,18 @@
   function buildUtilitiesSection() {
     const sec = el("div", { class: "was-section" });
     sec.appendChild(el("h3", { text: "Utilities" }));
-    const open = el("button", { class: "was-btn", text: "Map Scraping", title: "Export map data to an Excel or CSV file", onclick: openMapScraper });
+    const open = el("button", { class: "was-button was-primary", text: "Map Scraping", title: "Export map data to an Excel or CSV file", onclick: openMapScraper });
     const btns = [open];
     if (scrapeState.active) {
       open.disabled = true;
-      const stop = el("button", { class: "was-btn danger", text: scrapeState.running ? "Stop" : "Stopping…", title: "Stop the running scrape. Nothing is downloaded.", onclick: () => { stopScrape(); refreshUI(); } });
+      const stop = el("button", { class: "was-button was-danger", text: scrapeState.running ? "Stop" : "Stopping…", title: "Stop the running scrape. Nothing is downloaded.", onclick: () => { stopScrape(); refreshUI(); } });
       if (!scrapeState.running) stop.disabled = true;
       btns.push(stop);
     }
-    sec.appendChild(el("div", { class: "was-btns" }, btns));
+    sec.appendChild(el("div", { class: "was-buttons" }, btns));
     if (scrapeState.last && !scrapeState.active) {
       const at = new Date(scrapeState.last.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-      sec.appendChild(el("div", { class: "was-muted", style: "margin-top:8px; padding-top:8px; border-top:1px solid var(--was-border)", text: `${at} · ${scrapeState.last.text}` }));
+      sec.appendChild(el("div", { class: "was-help", style: "margin-top:8px; padding-top:8px; border-top:1px solid var(--border)", text: `${at} · ${scrapeState.last.text}` }));
     }
     return sec;
   }
@@ -6743,29 +6838,30 @@
   // the popup sits on the page itself, under WME's own form styles.
   const MS_STYLE = `
     .was-ms-overlay { position: fixed; inset: 0; z-index: 100000; display: flex; align-items: center; justify-content: center;
-      background: rgba(15,23,32,.55); font: 13px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: #202324;
-      --was-text: #202324; --was-muted: #5c6670; --was-border: #d9dde1; --was-well: #dfe4e9; }
+      background: rgba(15,23,32,.55); font: 13px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: var(--text);
+      --text: var(--content_default, #202124); --muted: var(--content_p2, #55595e); --border: var(--hairline, #d5d7db);
+      --hover: var(--surface_variant, #e8eaed); --subtle: var(--background_variant, #f2f4f7); --was-well: var(--surface_variant, #e8eaed);
+      --accent: var(--primary_variant, #0075e3); --go: var(--safe_variant, #118742); }
     .was-ms-overlay *, .was-ms-overlay *::before, .was-ms-overlay *::after { box-sizing: border-box; }
     .was-ms-modal { width: 94vw; height: 92vh; display: flex; flex-direction: column; overflow: hidden; outline: none;
-      background: #eef1f4; border-radius: 12px; box-shadow: 0 24px 70px rgba(0,0,0,.5); }
-    .was-ms-head { display: flex; align-items: center; padding: 10px 14px 10px 18px; background: #fff; border-bottom: 1px solid var(--was-border); }
-    .was-ms-head h2 { flex: 1; margin: 0; font-size: 17px; font-weight: 700; color: var(--was-text); }
-    .was-ms-close { width: 32px; height: 32px; padding: 0; border: none; border-radius: 6px; background: none; font-size: 22px; line-height: 1; color: var(--was-muted); cursor: pointer; }
-    .was-ms-close:hover { background: #eef1f4; color: var(--was-text); }
+      background: var(--subtle); border-radius: 12px; box-shadow: 0 24px 70px rgba(0,0,0,.5); }
+    .was-ms-head { display: flex; align-items: center; padding: 10px 14px 10px 18px; background: #fff; border-bottom: 1px solid var(--border); }
+    .was-ms-head h2 { flex: 1; margin: 0; font-size: 17px; font-weight: 700; color: var(--text); }
+    .was-ms-close { width: 32px; height: 32px; padding: 0; border: none; border-radius: 6px; background: none; font-size: 22px; line-height: 1; color: var(--muted); cursor: pointer; }
+    .was-ms-close:hover { background: var(--subtle); color: var(--text); }
     .was-ms-body { flex: 1; min-height: 0; display: flex; }
-    .was-ms-side { flex: none; width: 230px; padding: 14px; overflow: auto; background: #fff; border-right: 1px solid var(--was-border);
+    .was-ms-side { flex: none; width: 230px; padding: 14px; overflow: auto; background: #fff; border-right: 1px solid var(--border);
       display: flex; flex-direction: column; gap: 8px; }
-    .was-ms-side h3, .was-ms-col h3 { margin: 0; font-size: 11px; font-weight: 700; line-height: 1.4; letter-spacing: .08em; text-transform: uppercase; color: var(--was-muted); }
+    .was-ms-side h3, .was-ms-col h3 { margin: 0; font-size: 11px; font-weight: 700; line-height: 1.4; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
     .was-ms-side h3:not(:first-child) { margin-top: 14px; }
     .was-ms-flow { flex: 1; min-width: 0; display: grid; gap: 12px; padding: 14px; overflow-x: auto;
       grid-template-columns: minmax(170px, 1fr) minmax(170px, 1fr) minmax(320px, 2.4fr) minmax(170px, 1fr); }
     .was-ms-col { min-height: 0; min-width: 0; display: flex; flex-direction: column; background: var(--was-well); border-radius: 10px; }
     .was-ms-col h3 { padding: 12px 14px 4px; }
     .was-ms-col-body { flex: 1; min-height: 0; overflow: auto; padding: 8px 14px 16px; display: flex; flex-direction: column; align-items: flex-start; gap: 9px; }
-    .was-ms-foot { display: flex; align-items: center; gap: 14px; padding: 10px 14px 10px 18px; background: #fff; border-top: 1px solid var(--was-border); }
-    .was-ms-note { flex: 1; min-width: 0; color: var(--was-muted); }
-    .was-ms-go { padding: 9px 38px; border: 1px solid #138a3f; border-radius: 8px; background: #16a34a; color: #fff; font: inherit; font-size: 15px; font-weight: 700; cursor: pointer; }
-    .was-ms-go:hover { background: #15923f; }
+    .was-ms-foot { display: flex; align-items: center; gap: 14px; padding: 10px 14px 10px 18px; background: #fff; border-top: 1px solid var(--border); }
+    .was-ms-note { flex: 1; min-width: 0; color: var(--muted); }
+    .was-ms-go { padding: 9px 38px; border: 1px solid transparent; border-radius: 8px; background: var(--go); color: #fff; font: inherit; font-size: 15px; font-weight: 700; cursor: pointer; }
     .was-ms-go:disabled { opacity: .45; cursor: not-allowed; }
 
     /* Blocks. */
@@ -6778,7 +6874,7 @@
     .was-ms-word { white-space: nowrap; }
     .was-ms-value { max-width: 100%; padding: 2px 9px; border-radius: 12px; background: rgba(255,255,255,.24); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .was-ms-block select, .was-ms-block input[type=text], .was-ms-block input[type=number], .was-ms-block input[type=date], .was-ms-pill, .was-ms-group-head select {
-      width: auto; height: 24px; min-height: 0; margin: 0; padding: 0 8px; border: none; border-radius: 12px; background: #fff; color: #202324;
+      width: auto; height: 24px; min-height: 0; margin: 0; padding: 0 8px; border: none; border-radius: 12px; background: #fff; color: var(--text);
       font: inherit; font-weight: 500; line-height: 24px; box-shadow: none; outline: none; }
     .was-ms-block select, .was-ms-group-head select { max-width: 100%; padding: 0 4px 0 8px; cursor: pointer; }
     .was-ms-block input.was-ms-text { width: 150px; }
@@ -6796,7 +6892,7 @@
     .was-ms-add { padding: 6px 12px; border: 1.5px dashed #9aa4ad; border-radius: 8px; background: transparent; color: #46505a; font: inherit; font-weight: 600; cursor: pointer; }
     .was-ms-add:hover { border-color: #5c6670; background: rgba(255,255,255,.6); }
     .was-ms-add:disabled { opacity: .45; cursor: not-allowed; }
-    .was-ms-hint { color: var(--was-muted); font-size: 12px; }
+    .was-ms-hint { color: var(--muted); font-size: 12px; }
 
     /* A group is a block that holds blocks. */
     .was-ms-group { --c: #c77700; align-self: stretch; padding-bottom: 8px; border-radius: 8px; background: var(--c); box-shadow: inset 0 -2px 0 rgba(0,0,0,.22), 0 1px 2px rgba(0,0,0,.25); }
@@ -6805,9 +6901,9 @@
       display: flex; flex-direction: column; align-items: flex-start; gap: 9px; }
 
     /* Lanes: a count stepper and one lane sign per lane. */
-    .was-ms-stepper { display: inline-flex; align-items: center; height: 24px; border-radius: 12px; background: #fff; color: #202324; overflow: hidden; }
-    .was-ms-stepper button { width: 22px; height: 24px; padding: 0; border: none; background: none; color: #202324; font: inherit; font-weight: 700; cursor: pointer; }
-    .was-ms-stepper button:hover { background: #e3e8ed; }
+    .was-ms-stepper { display: inline-flex; align-items: center; height: 24px; border-radius: 12px; background: #fff; color: var(--text); overflow: hidden; }
+    .was-ms-stepper button { width: 22px; height: 24px; padding: 0; border: none; background: none; color: var(--text); font: inherit; font-weight: 700; cursor: pointer; }
+    .was-ms-stepper button:hover { background: var(--hover); }
     .was-ms-stepper span { min-width: 18px; text-align: center; font-weight: 600; }
     /* The signs themselves are the editor's own (.lane-arrow, from WME's stylesheet), on white as in its Lanes panel. */
     .was-ms-lanes { display: inline-flex; gap: 3px; padding: 5px 6px 9px; border-radius: 8px; background: #fff; }
@@ -6817,39 +6913,39 @@
     .was-ms-lane-any { font: 500 10px/38px system-ui, sans-serif; color: #fff; }
 
     /* Dropdown panels: the add-filter menu, checklists, the arrow picker. */
-    .was-ms-pop { position: fixed; z-index: 1; max-width: 380px; padding: 8px; border: 1px solid var(--was-border); border-radius: 8px; background: #fff; box-shadow: 0 8px 28px rgba(0,0,0,.3); }
+    .was-ms-pop { position: fixed; z-index: 1; max-width: 380px; padding: 8px; border: 1px solid var(--border); border-radius: 8px; background: #fff; box-shadow: 0 8px 28px rgba(0,0,0,.3); }
     .was-ms-menu { display: flex; flex-direction: column; gap: 6px; min-width: 230px; }
     .was-ms-menu.was-ms-arrows { display: flex; flex-direction: row; gap: 5px; min-width: 0; padding: 2px 2px 6px; }
-    .was-ms-menu input[type=text] { width: 100%; height: 28px; margin: 0; padding: 0 8px; border: 1px solid #c2c8ce; border-radius: 6px; background: #fff; color: #202324; font: inherit; box-shadow: none; }
+    .was-ms-menu input[type=text] { width: 100%; height: 28px; margin: 0; padding: 0 8px; border: 1px solid var(--border); border-radius: 6px; background: #fff; color: var(--text); font: inherit; box-shadow: none; }
     .was-ms-menu-list, .was-ms-checks { max-height: 46vh; overflow: auto; display: flex; flex-direction: column; }
-    .was-ms-menu-group { padding: 6px 6px 2px; font-size: 10px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--was-muted); }
-    .was-ms-menu-item { padding: 5px 8px; border: none; border-radius: 5px; background: none; color: #202324; font: inherit; text-align: left; cursor: pointer; }
-    .was-ms-menu-item:hover { background: #eef1f4; }
+    .was-ms-menu-group { padding: 6px 6px 2px; font-size: 10px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+    .was-ms-menu-item { padding: 5px 8px; border: none; border-radius: 5px; background: none; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
+    .was-ms-menu-item:hover { background: var(--subtle); }
     .was-ms-menu-item:disabled { opacity: .4; cursor: default; background: none; }
     .was-ms-menu-tools { display: flex; gap: 6px; }
-    .was-ms-menu-tools button { padding: 2px 10px; border: 1px solid #c2c8ce; border-radius: 12px; background: #fff; color: #202324; font: inherit; font-size: 12px; cursor: pointer; }
-    .was-ms-check { display: flex; align-items: center; gap: 7px; margin: 0; padding: 4px 6px; border-radius: 5px; color: #202324; font-weight: 400; cursor: pointer; }
-    .was-ms-check:hover { background: #eef1f4; }
+    .was-ms-menu-tools button { padding: 2px 10px; border: 1px solid var(--border); border-radius: 12px; background: #fff; color: var(--text); font: inherit; font-size: 12px; cursor: pointer; }
+    .was-ms-check { display: flex; align-items: center; gap: 7px; margin: 0; padding: 4px 6px; border-radius: 5px; color: var(--text); font-weight: 400; cursor: pointer; }
+    .was-ms-check:hover { background: var(--subtle); }
     .was-ms-check input { width: auto; margin: 0; }
 
     /* Left panel. */
     .was-ms-presets, .was-ms-detail { display: flex; flex-direction: column; gap: 4px; }
-    .was-ms-preset { display: flex; align-items: center; gap: 2px; padding-right: 3px; border: 1px solid var(--was-border); border-radius: 7px; background: #f5f7f9; }
+    .was-ms-preset { display: flex; align-items: center; gap: 2px; padding-right: 3px; border: 1px solid var(--border); border-radius: 7px; background: var(--subtle); }
     .was-ms-preset:hover { border-color: #9aa4ad; }
-    .was-ms-preset-name { flex: 1; min-width: 0; padding: 7px 9px; border: none; background: none; color: #202324; font: inherit; font-weight: 600; text-align: left; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .was-ms-preset input { flex: 1; min-width: 0; height: 30px; margin: 0 -3px 0 0; padding: 0 8px; border: 1px solid #0b7fd4; border-radius: 6px; background: #fff; color: #202324; font: inherit; box-shadow: none; }
-    .was-ms-icon { flex: none; width: 24px; height: 24px; padding: 0; border: none; border-radius: 5px; background: none; color: var(--was-muted); font-size: 14px; line-height: 1; cursor: pointer; }
-    .was-ms-icon:hover { background: #e3e8ed; color: #202324; }
+    .was-ms-preset-name { flex: 1; min-width: 0; padding: 7px 9px; border: none; background: none; color: var(--text); font: inherit; font-weight: 600; text-align: left; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .was-ms-preset input { flex: 1; min-width: 0; height: 30px; margin: 0 -3px 0 0; padding: 0 8px; border: 1px solid var(--accent); border-radius: 6px; background: #fff; color: var(--text); font: inherit; box-shadow: none; }
+    .was-ms-icon { flex: none; width: 24px; height: 24px; padding: 0; border: none; border-radius: 5px; background: none; color: var(--muted); font-size: 14px; line-height: 1; cursor: pointer; }
+    .was-ms-icon:hover { background: var(--hover); color: var(--text); }
     .was-ms-side .was-ms-add { width: 100%; }
-    .was-ms-radio { display: flex; align-items: flex-start; gap: 8px; margin: 0; padding: 7px 9px; border: 1px solid var(--was-border); border-radius: 7px; font-weight: 400; cursor: pointer; }
-    .was-ms-radio.on { border-color: #0b7fd4; background: #eef6fd; }
+    .was-ms-radio { display: flex; align-items: flex-start; gap: 8px; margin: 0; padding: 7px 9px; border: 1px solid var(--border); border-radius: 7px; font-weight: 400; cursor: pointer; }
+    .was-ms-radio.on { border-color: var(--accent); background: var(--surface_alt, #e5f6ff); }
     .was-ms-radio input { width: auto; margin: 3px 0 0; }
     .was-ms-radio b, .was-ms-radio small { display: block; }
-    .was-ms-radio small { color: var(--was-muted); font-size: 11px; }
-    .was-ms-units { display: flex; border: 1px solid var(--was-border); border-radius: 7px; overflow: hidden; }
-    .was-ms-unit { flex: 1; padding: 6px 0; border: none; background: #f5f7f9; color: #202324; font: inherit; font-weight: 600; cursor: pointer; }
-    .was-ms-unit + .was-ms-unit { border-left: 1px solid var(--was-border); }
-    .was-ms-unit.on { background: #0b7fd4; color: #fff; }
+    .was-ms-radio small { color: var(--muted); font-size: 11px; }
+    .was-ms-units { display: flex; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; }
+    .was-ms-unit { flex: 1; padding: 6px 0; border: none; background: var(--subtle); color: var(--text); font: inherit; font-weight: 600; cursor: pointer; }
+    .was-ms-unit + .was-ms-unit { border-left: 1px solid var(--border); }
+    .was-ms-unit.on { background: var(--accent); color: #fff; }
   `;
 
   // ---------------------------------------------------------------------------
@@ -6904,7 +7000,7 @@
     }
 
     // Inject styles + sidebar tab.
-    document.head.appendChild(el("style", { text: STYLE + MS_STYLE }));
+    kit.addStyles(STYLE + MS_STYLE);
     try { mapViewportEl = await sdk.Map.getMapViewportElement(); } catch (e) {}
     sdk.Sidebar.registerScriptTab().then(({ tabLabel, tabPane: pane }) => {
       tabLabel.textContent = "Auto Scan";
